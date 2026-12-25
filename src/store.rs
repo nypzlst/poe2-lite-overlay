@@ -23,6 +23,12 @@ const CONFIG: &str = "config.json";
 pub fn dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        // Tests save things too, and the player's own must stay untouched.
+        if cfg!(test) {
+            let d = std::env::temp_dir().join("poe2-lite-overlay-tests");
+            fs::create_dir_all(&d).expect("temporary folder");
+            return d;
+        }
         let beside = std::env::current_exe()
             .ok()
             .and_then(|p| Some(p.parent()?.join("data")));
@@ -180,6 +186,13 @@ pub fn leagues(http: &Client, lang: Lang) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_stay_away_from_the_players_folder() {
+        assert!(dir().starts_with(std::env::temp_dir()));
+        save("probe.json", &1).unwrap();
+        assert_eq!(load::<i32>("probe.json"), Some(1));
+    }
 
     #[test]
     fn settings_follow_the_player_not_the_exe() {
