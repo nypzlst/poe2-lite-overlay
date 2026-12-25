@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use egui::{Event, Pos2, RawInput, Rect, ViewportId, vec2};
-use poe2_lite_overlay::app::{App, Look, Tab};
+use poe2_lite_overlay::app::{App, Look, Tab, Update};
 use poe2_lite_overlay::raster::{Canvas, Painter};
 use poe2_lite_overlay::vision::Picture;
 use poe2_lite_overlay::{stash::Day, ui};
@@ -143,4 +143,9 @@ fn main() {
     s.save(&mut app, "6-rates");
     app.tab = Tab::Settings;
     s.save(&mut app, "7-settings");
+    app.note = None;
+    app.update = Update::Ready("9.9.9".into());
+    s.save(&mut app, "8-update");
+    app.update = Update::Failed("нет соединения с сервером".into());
+    s.save(&mut app, "9-update-failed");
 }
