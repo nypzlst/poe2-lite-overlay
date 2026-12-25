@@ -9,7 +9,7 @@ use egui::{
     TextureHandle, TextureOptions, Ui, vec2,
 };
 
-use crate::app::{Action, App, Look, Tab, Update};
+use crate::app::{Action, App, Check, Look, Tab, Update};
 use crate::config::Slot;
 use crate::guide::{Block, File, Place, State};
 use crate::icons::Icons;
@@ -25,6 +25,7 @@ use crate::statdb::{Db, Kind};
 use crate::tabs;
 use crate::trade::{self, now};
 use crate::update;
+use crate::wear::{self, Answer};
 
 /// Panel width in points; the height follows the content up to a limit.
 pub const WIDTH: f32 = 440.0;
@@ -357,6 +358,7 @@ fn price(ui: &mut Ui, app: &mut App) {
     if stone {
         waystone(ui, app, &c.item);
     }
+    let put_on = verdict(ui, app, &c);
     let mut search = false;
     let mut keep = false;
     if let Some(id) = &c.rate_id {
@@ -415,6 +417,137 @@ fn price(ui: &mut Ui, app: &mut App) {
     if keep {
         app.keep_checked();
     }
+    if let Some(place) = put_on {
+        app.put_on(place);
+    }
+}
+
+/// Wear, sell or throw away. Returns the place if the player says that the
+/// item is worn there.
+fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
+    if !wear::is_gear(&c.item) || c.rate_id.is_some() {
+        return None;
+    }
+    let price = match &c.look {
+        Look::Done(f) => Some(trade::typical(&f.listings, |x| app.rates.exalted(x)).map(|p| p.0)),
+        _ => None,
+    };
+    let a = c.advice.as_ref();
+    let answer = a.map_or(Answer::Silent, |a| a.answer);
+    let (title, color) = match (answer, price) {
+        _ if c.item.unidentified => ("Сначала опознай".into(), GOLD),
+        (Answer::Wear, _) => ("Надеть".into(), GOOD),
+        (Answer::Maybe, _) => ("Похоже на вещь из гайда".into(), GOOD),
+        (Answer::On, _) => ("Это на тебе".into(), TEXT),
+        (_, Some(Some(p))) if p >= app.cfg.junk => (
+            format!("Продать, похожие около {}", money(p, &app.rates)),
+            GOLD,
+        ),
+        (_, Some(Some(p))) => (
+            format!("Можно выкинуть, похожие около {}", money(p, &app.rates)),
+            DIM,
+        ),
+        (_, Some(None)) => ("Похожих не продают, цену не знаю".into(), DIM),
+        (_, None) => match c.look {
+            Look::Busy => ("Смотрю цену…".into(), DIM),
+            _ if waiting(&c.look).is_some() => ("Цена чуть позже".into(), DIM),
+            Look::Idle => ("Цену покажет кнопка «Искать»".into(), DIM),
+            _ => ("Цену узнать не вышло".into(), DIM),
+        },
+    };
+    let mut place = None;
+    let places = wear::places(&c.item);
+    row(ui, 26.0, rtl(), |ui| {
+        let ask = |ui: &mut Ui, text: &str| {
+            let r = ui.add(egui::Button::new(RichText::new(text).size(13.0)));
+            r.on_hover_text("Запомню и буду сравнивать с этой вещью остальные.")
+                .clicked()
+        };
+        match places {
+            _ if answer == Answer::On || c.item.unidentified => {}
+            [] => {}
+            [one] => {
+                if ask(ui, "Это на мне") {
+                    place = Some(*one);
+                }
+            }
+            more => {
+                ui.menu_button(RichText::new("Это на мне").size(13.0), |ui| {
+                    for p in more {
+                        if ask(ui, crate::guide::slot_name(p)) {
+                            place = Some(*p);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+        ui.with_layout(ltr(), |ui| {
+            ui.add(Label::new(strong(title, 16.0).color(color)).truncate());
+        });
+    });
+    if c.item.unidentified {
+        return place;
+    }
+    let mut why = vec![];
+    match a {
+        None if app.guide.mine.is_none() => {
+            why.push("Выбери гайд во вкладке «Гайд», скажу, надевать ли".to_owned());
+        }
+        None if app.names_error.is_some() => why.push("Названия для гайда не загрузились".into()),
+        None if places.is_empty() => {
+            why.push("Такие вещи сверяю с гайдом только по имени".into());
+        }
+        None => why.push("Загружаю названия, чтобы сравнить с гайдом…".into()),
+        Some(a) => {
+            let of = a.have.len() + a.miss.len();
+            match &a.unique {
+                Some(_) if a.answer != Answer::No => why.push("Эта вещь есть в гайде".into()),
+                Some(u)
+                    if a.worn.as_ref().is_some_and(|w| w.0 == *u)
+                        && c.item.name.as_ref() == Some(u) =>
+                {
+                    why.push("Такая же уже на тебе, сравни числа".into());
+                }
+                Some(u) => why.push(format!("В гайде здесь «{u}»")),
+                None if a.other_kind => why.push("По гайду здесь другой вид оружия".into()),
+                None if of == 0 => why.push("Гайд про это место ничего не говорит".into()),
+                None => {
+                    let mut t = format!("По гайду свойств: {} из {of}", a.have.len());
+                    if let Some((_, n)) = &a.worn {
+                        t += &format!(", на тебе {n} из {of}");
+                    } else if a.answer != Answer::On {
+                        t += ". Что на тебе, пока не знаю";
+                    }
+                    why.push(t);
+                }
+            }
+        }
+    }
+    if !why.is_empty() {
+        ui.add(Label::new(small(why.join("  ·  "))).truncate());
+    }
+    if let Some(a) = a.filter(|a| !a.other_kind && !(a.have.is_empty() && a.miss.is_empty())) {
+        ui.collapsing(
+            small("Что с гайдом (числа из гайда)"),
+            |ui| {
+                if places.len() > 1 {
+                    ui.label(small(crate::guide::slot_name(&a.place)));
+                }
+                for (name, list, color) in [
+                    ("Есть", &a.have, GOOD),
+                    ("Не хватает", &a.miss, DIM),
+                    ("Потеряешь", &a.lose, BAD),
+                ] {
+                    if !list.is_empty() {
+                        let t = format!("{name}: {}", list.join(", "));
+                        ui.label(RichText::new(t).size(12.0).color(color));
+                    }
+                }
+            },
+        );
+    }
+    place
 }
 
 fn add_button(ui: &mut Ui, added: bool) -> bool {
@@ -1447,6 +1580,25 @@ fn guide(ui: &mut Ui, app: &mut App) {
         app.guide_chosen();
         return;
     }
+    let worn = app.wardrobe.worn.len();
+    ui.horizontal(|ui| {
+        if worn == 0 {
+            let key = app.cfg.price.label();
+            ui.label(small(format!(
+                "Покажи, что на тебе: {key} на надетой вещи и кнопка «Это на мне»."
+            )));
+        } else {
+            ui.label(small(format!("Знаю надетых вещей: {worn}")));
+            let b = egui::Button::new(small("Забыть")).frame(false);
+            if ui
+                .add(b)
+                .on_hover_text("Например, если играешь другим персонажем.")
+                .clicked()
+            {
+                app.undress();
+            }
+        }
+    });
     if let Some(i) = app.guide.elsewhere() {
         let title = app.guide.files[i].title();
         ui.horizontal(|ui| {
@@ -1938,6 +2090,12 @@ fn settings(ui: &mut Ui, app: &mut App) {
                 );
                 apply |= r.drag_stopped() || r.lost_focus();
                 ui.label("значения свойства");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Выкидывать вещи дешевле");
+                let r = ui.add(number(&mut app.cfg.junk).speed(0.1).range(0.0..=1e6));
+                apply |= r.drag_stopped() || r.lost_focus();
+                ui.label("возв.");
             });
             ui.horizontal(|ui| {
                 ui.label("Размер окна");

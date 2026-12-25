@@ -45,6 +45,9 @@ pub struct Names {
     /// English name in lower case -> Russian name.
     pub uniques: HashMap<String, String>,
     pub bases: HashMap<String, String>,
+    /// English base in lower case -> its class in the game's data.
+    #[serde(default)]
+    pub kinds: HashMap<String, String>,
     /// Only the passives worth calling by name.
     pub passives: HashMap<String, String>,
     /// English key of a modifier -> Russian text with `#` for numbers.
@@ -55,6 +58,8 @@ pub struct Names {
 struct Thing {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    item_class: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +97,10 @@ impl Names {
 
     pub fn fresh<'a>(&self, gems: impl IntoIterator<Item = &'a str>, now: u64) -> bool {
         let age = now.saturating_sub(self.time);
+        // Kept by a version that did not need the classes yet.
+        if self.kinds.is_empty() {
+            return false;
+        }
         age < HOUR || age < WEEK && gems.into_iter().all(|g| self.gems.contains_key(g))
     }
 
@@ -138,7 +147,11 @@ impl Names {
             if kind == "Gem" || kind == "Gems" {
                 self.gems.insert(tail(&path).into(), Name { ru, en });
             } else if WORN.contains(&kind) {
-                self.bases.insert(text::name_key(&en), ru);
+                let key = text::name_key(&en);
+                if let Some(c) = t.item_class {
+                    self.kinds.insert(key.clone(), c);
+                }
+                self.bases.insert(key, ru);
             }
         }
     }
@@ -409,7 +422,10 @@ pub mod tests {
             let name = |en: &str, r: &str| serde_json::json!({"name": if ru { r } else { en }});
             serde_json::from_value(serde_json::json!({
                 "Metadata/Items/Gem/SupportGemFluke": name("Fluke", "Удача"),
-                "Metadata/Items/Rings/FourRing3": name("Ruby Ring", "Кольцо с рубином"),
+                "Metadata/Items/Rings/FourRing3": {
+                    "name": if ru { "Кольцо с рубином" } else { "Ruby Ring" },
+                    "item_class": "Ring",
+                },
                 "Metadata/Items/Currency/CurrencyX": name("Orb", "Сфера"),
                 "Metadata/Items/Gems/SkillGemOld": name("[DNT] Old", "[DNT] Old"),
             }))
@@ -419,6 +435,7 @@ pub mod tests {
         n.things(things(false), things(true));
         assert_eq!(n.gem("SupportGemFluke").ru, "Удача");
         assert_eq!((n.gems.len(), n.bases.len()), (1, 1));
+        assert_eq!(n.kinds["ruby ring"], "Ring");
 
         // An unknown gem asks for new names, but not on every look.
         n.time = 1_000_000;
@@ -427,5 +444,8 @@ pub mod tests {
         assert!(!n.fresh(["SupportGemNew"], hour));
         assert!(n.fresh(["SupportGemNew"], hour - 1));
         assert!(!n.fresh(["SupportGemFluke"], n.time + WEEK));
+        // Kept by an older version.
+        n.kinds.clear();
+        assert!(!n.fresh(["SupportGemFluke"], day));
     }
 }

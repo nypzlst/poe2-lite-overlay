@@ -24,7 +24,7 @@ impl From<String> for Error {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Listing {
     pub amount: f64,
     pub currency: String,

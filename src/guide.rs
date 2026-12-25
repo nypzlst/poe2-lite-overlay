@@ -882,6 +882,14 @@ impl Shelf {
         self.own.as_ref()
     }
 
+    /// The player's version alone, without a look into any folder.
+    pub fn recall(&mut self) -> Option<&Guide> {
+        if self.own.is_none() {
+            self.own = self.mine.as_ref().and_then(|m| Guide::parse(&m.text));
+        }
+        self.own.as_ref()
+    }
+
     /// From now on this file is what the character is built by.
     pub fn take(&mut self, i: usize) {
         let f = &self.files[i];

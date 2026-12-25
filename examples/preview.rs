@@ -11,7 +11,9 @@ use poe2_lite_overlay::lang::Lang;
 use poe2_lite_overlay::maps::{self, Danger};
 use poe2_lite_overlay::raster::{Canvas, Painter};
 use poe2_lite_overlay::session::MapRun;
+use poe2_lite_overlay::trade::{Found, Listing};
 use poe2_lite_overlay::vision::Picture;
+use poe2_lite_overlay::wear::Wardrobe;
 use poe2_lite_overlay::{stash::Day, ui};
 
 struct Shot {
@@ -177,6 +179,7 @@ fn main() {
     app.stash.history.extend(last);
     s.save(&mut app, "5-stash");
     guides(&mut s, &mut app);
+    verdicts(&mut s, &mut app, &items);
     session(&mut s, &mut app);
     waystones(&mut s, &mut app);
     app.tab = Tab::Rates;
@@ -251,6 +254,62 @@ fn guides(s: &mut Shot, app: &mut App) {
         }
     }
 }
+
+/// "Wear, sell or throw away" with made-up prices, without asking the site.
+fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
+    let (search, guide) = (app.cfg.auto_search, std::mem::take(&mut app.guide));
+    app.cfg.auto_search = false;
+    app.wardrobe = Wardrobe::default();
+    let price = |ex: f64| {
+        let lot = |i: usize| Listing {
+            amount: ex + i as f64,
+            currency: "exalted".into(),
+            seller: format!("seller {i}"),
+            ..Listing::default()
+        };
+        Look::Done(Found {
+            id: "x".into(),
+            total: 5,
+            listings: (0..5).map(lot).collect(),
+        })
+    };
+    let show = |s: &mut Shot, app: &mut App, i: usize, look: Look, name: &str| {
+        app.item_text(&items[i], false);
+        wait(app, "названия", |a| {
+            a.guide.mine.is_none() || a.names_ready()
+        });
+        app.check.as_mut().unwrap().look = look;
+        s.save(app, name);
+    };
+    show(s, app, 3, price(1.0), "4h-verdict-no-guide");
+    let root = format!("{}/guides/wear", s.dir);
+    std::fs::create_dir_all(format!("{root}/BuildPlanner")).unwrap();
+    std::fs::write(format!("{root}/BuildPlanner/Wear.build"), WEAR).unwrap();
+    app.guide.folders.game = Some(root.into());
+    app.refresh_guide();
+    app.guide.take(0);
+    show(s, app, 3, price(40.0), "4i-verdict-maybe");
+    app.put_on("Belt1");
+    s.save(app, "4j-verdict-on");
+    show(s, app, 6, price(1.0), "4k-verdict-ring");
+    app.put_on("Ring2");
+    show(s, app, 5, price(700.0), "4l-verdict-unique");
+    show(s, app, 4, price(60.0), "4m-verdict-sell");
+    show(s, app, 1, price(1.0), "4n-verdict-junk");
+    show(s, app, 0, Look::Idle, "4o-verdict-idle");
+    app.tab = Tab::Guide;
+    s.save(app, "4p-guide-worn");
+    app.guide = guide;
+    app.cfg.auto_search = search;
+}
+
+const WEAR: &str = r#"{"name": "Bolt", "skills": [], "passives": [], "inventory_slots": [
+{"inventory_id": "Belt1", "additional_text": "Rawhide Belt\n1. +90 to maximum Life\n2. +31% to Fire Resistance\n3. +26% to Cold Resistance\n4. +36% to Lightning Resistance\n5. +90 to maximum Mana"},
+{"inventory_id": "Ring1", "unique_name": "Snakepit"},
+{"inventory_id": "Ring2", "additional_text": "Ruby Ring\n1. +150 to maximum Mana\n2. +31% to Fire Resistance\n3. 35% increased Cold Damage"},
+{"inventory_id": "BodyArmour1", "additional_text": "Vile Robe\n1. +38 to Spirit\n2. +31% to Fire Resistance\n3. +100 to maximum Life"},
+{"inventory_id": "Helm1", "unique_name": "Scold's Bridle"},
+{"inventory_id": "Weapon1", "additional_text": "Siphoning Wand\n1. +5 to Level of all Spell Skills"}]}"#;
 
 /// With `GAME_DIR` set the last picture uses the real log.
 fn session(s: &mut Shot, app: &mut App) {

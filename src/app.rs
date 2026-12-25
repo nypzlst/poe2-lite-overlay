@@ -28,6 +28,7 @@ use crate::tabs::{self, Kind};
 use crate::trade::{self, Error, Found, Trade};
 use crate::update;
 use crate::vision::{Number, Picture, Reader};
+use crate::wear::{self, Advice, Shown, Wardrobe};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -76,7 +77,7 @@ enum Reply {
     /// How many pictures of currency have arrived, out of how many.
     Pictures(usize, usize),
     Book(Result<Book, String>),
-    Names(Lang, Result<Names, String>),
+    Names(Lang, Result<Box<Names>, String>),
     Updated(Result<Option<String>, String>),
 }
 
@@ -116,6 +117,8 @@ pub struct Check {
     /// Bulk goods are priced by poe.ninja without asking the trade site.
     pub rate_id: Option<String>,
     pub added: bool,
+    /// What the guide thinks of it, as soon as the names are there.
+    pub advice: Option<Advice>,
     /// Goes to the stash as soon as its price is known.
     add: bool,
 }
@@ -135,6 +138,7 @@ pub struct App {
     pub session: Session,
     pub diary: Diary,
     pub guide: Shelf,
+    pub wardrobe: Wardrobe,
     /// What the author has changed, once the names for it are there.
     pub changes: Option<Changes>,
     names: Option<Names>,
@@ -205,6 +209,7 @@ impl App {
             session: session.upgraded(),
             diary: store::load("maps.json").unwrap_or_default(),
             guide: Shelf::load(),
+            wardrobe: Wardrobe::load(),
             changes: None,
             names: None,
             names_busy: false,
@@ -289,8 +294,9 @@ impl App {
                     match r {
                         _ if lang != self.cfg.lang => {}
                         Ok(n) => {
-                            self.names = Some(n);
+                            self.names = Some(*n);
                             self.changes = None;
+                            self.advise();
                         }
                         Err(e) => self.names_error = Some(e),
                     }
@@ -448,8 +454,10 @@ impl App {
             look: Look::Idle,
             rate_id: None,
             added: false,
+            advice: None,
             add,
         });
+        self.advise();
         self.match_rate();
         let by_rate = self.check.as_ref().is_some_and(|c| c.rate_id.is_some());
         if by_rate {
@@ -703,7 +711,7 @@ impl App {
         if let State::Newer(i) = state
             && self.changes.is_none()
         {
-            self.want_names(i);
+            self.want_names(Some(i));
             if let (Some(n), Some(own)) = (&self.names, self.guide.own()) {
                 self.changes = Some(guide::compare(own, &self.guide.files[i].guide, n));
             }
@@ -714,6 +722,38 @@ impl App {
     /// Another file was chosen, on either side of the comparison.
     pub fn guide_chosen(&mut self) {
         self.changes = None;
+        self.advise();
+    }
+
+    /// Compares the checked item with the guide and with what is worn.
+    fn advise(&mut self) {
+        let Some(c) = &self.check else { return };
+        if !wear::is_gear(&c.item) || self.guide.recall().is_none() {
+            return;
+        }
+        self.want_names(None);
+        if let (Some(c), Some(g), Some(n), Some(db)) =
+            (&mut self.check, self.guide.own(), &self.names, &self.db)
+        {
+            c.advice = wear::advise(&c.item, g, &self.wardrobe, n, db);
+        }
+    }
+
+    /// The checked item is what the player wears in this place.
+    pub fn put_on(&mut self, place: &str) {
+        let Some(c) = &self.check else { return };
+        let shown = Shown::new(&c.item);
+        // One thing cannot be worn twice.
+        self.wardrobe.worn.retain(|_, s| *s != shown);
+        self.wardrobe.worn.insert(place.to_owned(), shown);
+        self.wardrobe.save();
+        self.advise();
+    }
+
+    pub fn undress(&mut self) {
+        self.wardrobe.worn.clear();
+        self.wardrobe.save();
+        self.advise();
     }
 
     pub fn names_ready(&self) -> bool {
@@ -722,15 +762,16 @@ impl App {
 
     pub fn retry_names(&mut self) {
         self.names_error = None;
+        self.advise();
     }
 
-    /// Names are loaded only for a comparison, and then kept on disk.
-    fn want_names(&mut self, new: usize) {
+    /// Names are loaded only for something to compare, and kept on disk.
+    fn want_names(&mut self, new: Option<usize>) {
         if self.names_busy || self.names_error.is_some() {
             return;
         }
-        let new = &self.guide.files[new].guide;
-        let gems = self.guide.own().into_iter().chain([new]);
+        let new = new.map(|i| &self.guide.files[i].guide);
+        let gems = self.guide.own().into_iter().chain(new);
         let gems = gems.flat_map(guide::Guide::gems);
         let fresh = match &self.names {
             Some(n) => n.fresh(gems, trade::now()),
@@ -748,7 +789,7 @@ impl App {
         let lang = self.cfg.lang;
         thread::spawn(move || {
             let r = Client::new().and_then(|c| Names::load(&c, lang));
-            let _ = out.send(Reply::Names(lang, r));
+            let _ = out.send(Reply::Names(lang, r.map(Box::new)));
             wake();
         });
     }

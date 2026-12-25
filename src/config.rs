@@ -87,6 +87,8 @@ pub struct Config {
     /// The player allowed reading the game's own log.
     pub read_log: bool,
     pub game_dir: String,
+    /// In exalted orbs: cheaper things are not worth the trouble of selling.
+    pub junk: f64,
     /// Waystone modifiers the player does not want to meet.
     pub dangers: Vec<Danger>,
     pub price: Hotkey,
@@ -108,6 +110,7 @@ impl Default for Config {
             auto_update: true,
             read_log: false,
             game_dir: String::new(),
+            junk: 5.0,
             dangers: vec![],
             price: Hotkey::new(CTRL, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),
