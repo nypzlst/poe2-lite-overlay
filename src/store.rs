@@ -45,7 +45,7 @@ pub fn cache() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         elsewhere()
-            .or_else(|| local().filter(|d| usable(d)))
+            .or_else(|| local().filter(usable))
             .unwrap_or_else(|| dir().clone())
     })
 }
