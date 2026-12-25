@@ -46,6 +46,8 @@ pub enum Action {
     Close,
     Drag,
     Open(String),
+    /// Let the player point at a guide file.
+    PickGuide,
     /// Settings changed: save them and register the hotkeys again.
     Apply,
     Autostart(bool),
@@ -732,6 +734,35 @@ impl App {
     }
 
     /// Another file was chosen, on either side of the comparison.
+    /// The player has pointed at a file: it is theirs if there was none, and
+    /// something to compare with otherwise.
+    pub fn add_guide(&mut self, path: &std::path::Path) {
+        self.tab = Tab::Guide;
+        let (i, copied) = match self.guide.add(path) {
+            Ok(got) => got,
+            Err(e) => {
+                self.guide_chosen();
+                self.note = Some(e);
+                return;
+            }
+        };
+        let f = &self.guide.files[i];
+        let mut note = format!("Гайд «{}» загружен.", f.title());
+        if self.guide.own().is_some_and(|o| o.same(&f.guide)) {
+            note = "Это тот же гайд, по которому ты уже играешь.".into();
+        } else if self.guide.mine.is_none() {
+            self.guide.take(i);
+        } else {
+            self.guide.picked = Some(f.path.clone());
+        }
+        if copied {
+            note += " Файл уже в папке игры: открой дерево умений, кнопка планировщика вверху \
+                     слева, и выбери его.";
+        }
+        self.guide_chosen();
+        self.note = Some(note);
+    }
+
     pub fn guide_chosen(&mut self) {
         self.changes = None;
         self.advise();

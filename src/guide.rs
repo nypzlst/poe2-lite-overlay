@@ -233,7 +233,7 @@ impl Guide {
     }
 
     /// Same content whatever the file looks like.
-    fn same(&self, o: &Self) -> bool {
+    pub fn same(&self, o: &Self) -> bool {
         (&self.passives, &self.skills, &self.slots) == (&o.passives, &o.skills, &o.slots)
     }
 
@@ -992,10 +992,45 @@ impl Shelf {
 
     /// Puts a downloaded file where the game looks for it, never over another.
     pub fn install(&mut self, i: usize) -> io::Result<()> {
+        self.copy_in(&self.files[i].path)?;
+        self.scanned = None;
+        Ok(())
+    }
+
+    /// Takes in a file the player has pointed at, wherever it lies. Says which
+    /// one of `files` it is and whether it had to be copied into the game.
+    pub fn add(&mut self, from: &Path) -> Result<(usize, bool), String> {
+        let small = fs::metadata(from).is_ok_and(|m| m.len() <= MAX_BYTES);
+        let text = small.then(|| fs::read_to_string(from).ok()).flatten();
+        let new = text
+            .and_then(|t| Guide::parse(&t))
+            .ok_or("Это не файл гайда. Нужен файл .build из планировщика игры.")?;
+        self.scanned = None;
+        self.refresh();
+        let known = |s: &Self| s.files.iter().position(|f| same_path(&f.path, from));
+        let twin = |s: &Self| {
+            let same = |f: &File| f.guide.same(&new) && f.guide.name == new.name;
+            s.files
+                .iter()
+                .position(|f| f.place == Place::Game && same(f))
+        };
+        if let Some(i) = known(self).or_else(|| twin(self)) {
+            return Ok((i, false));
+        }
+        let to = self
+            .copy_in(from)
+            .map_err(|e| format!("Файл не скопировался в игру: {e}"))?;
+        self.scanned = None;
+        self.refresh();
+        let i = self.files.iter().position(|f| f.path == to);
+        i.map(|i| (i, true))
+            .ok_or_else(|| "Файл не прочитался, попробуй ещё раз.".into())
+    }
+
+    fn copy_in(&self, from: &Path) -> io::Result<PathBuf> {
         let missing = || io::Error::from(io::ErrorKind::NotFound);
         let dir = self.folders.planner().ok_or_else(missing)?;
         fs::create_dir_all(&dir)?;
-        let from = &self.files[i].path;
         let stem = from.file_stem().ok_or_else(missing)?.to_string_lossy();
         let free = (1..100)
             .map(|n| match n {
@@ -1004,9 +1039,8 @@ impl Shelf {
             })
             .find(|p| !p.exists())
             .ok_or_else(missing)?;
-        fs::copy(from, free)?;
-        self.scanned = None;
-        Ok(())
+        fs::copy(from, &free)?;
+        Ok(free)
     }
 
     /// The same text already lies in the game's folder.
@@ -1496,6 +1530,30 @@ mod tests {
         let read = |f: &str| fs::read_to_string(d.0.join("game/BuildPlanner").join(f)).unwrap();
         assert!(!read("a.build").contains("Icicle"));
         assert!(read("a 2.build").contains("Icicle"));
+    }
+
+    #[test]
+    fn a_guide_is_loaded_from_any_folder() {
+        let (d, mut s) = Disk::new("guide-add");
+        fs::create_dir_all(d.0.join("desk")).unwrap();
+        let bow = variant("Bow", &["SupportGemIcicle"]);
+        d.write("desk/bow.build", &bow, 1_000_000);
+        d.write("desk/notes.build", &json!("x"), 1_000_000);
+        look(&mut s);
+        let (i, copied) = s.add(&d.0.join("desk/bow.build")).unwrap();
+        assert_eq!((s.files[i].title().as_str(), copied), ("Bow", true));
+        assert_eq!(s.files[i].place, Place::Game);
+        assert!(d.0.join("game/BuildPlanner/bow.build").exists());
+        // Once more: it is there already.
+        let (again, copied) = s.add(&d.0.join("desk/bow.build")).unwrap();
+        assert_eq!((again, copied), (i, false));
+        assert!(!d.0.join("game/BuildPlanner/bow 2.build").exists());
+        // Downloads are looked through anyway.
+        d.write("downloads/snap.build", &variant("Snap", &[]), 2_000_000);
+        let (i, copied) = s.add(&d.0.join("downloads/snap.build")).unwrap();
+        assert_eq!((s.files[i].title().as_str(), copied), ("Snap", false));
+        assert!(s.add(&d.0.join("desk/notes.build")).is_err());
+        assert!(s.add(&d.0.join("desk/gone.build")).is_err());
     }
 
     #[test]

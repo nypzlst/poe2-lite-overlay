@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -162,6 +163,7 @@ struct Host {
 enum After {
     Drag,
     Focus(HWND),
+    PickGuide,
     Destroy,
     Menu,
 }
@@ -300,8 +302,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         Err(_) => None,
     });
     unsafe {
-        for a in after {
-            match a {
+        while !after.is_empty() {
+            match after.remove(0) {
                 After::Drag => {
                     let from = corner(hwnd);
                     ReleaseCapture();
@@ -319,6 +321,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 After::Focus(to) => {
                     SetForegroundWindow(to);
+                }
+                After::PickGuide => {
+                    let file = pick_guide(hwnd);
+                    HOST.with(|h| {
+                        if let Ok(mut h) = h.try_borrow_mut()
+                            && let Some(h) = h.as_mut()
+                        {
+                            h.picked(file, &mut after);
+                        }
+                    });
                 }
                 After::Destroy => {
                     DestroyWindow(hwnd);
@@ -1000,6 +1012,17 @@ impl Host {
         (again, changed)
     }
 
+    /// The player has chosen a file, or has changed their mind.
+    fn picked(&mut self, file: Option<PathBuf>, after: &mut Vec<After>) {
+        if let Some(f) = file {
+            self.app.add_guide(&f);
+            self.repaint(after);
+        }
+        if self.game_rect().is_some() {
+            after.push(After::Focus(self.game));
+        }
+    }
+
     /// The player has let go of the window: it opens here from now on.
     fn dropped(&mut self, at: (i32, i32)) {
         if !self.visible {
@@ -1060,6 +1083,7 @@ impl Host {
                 Action::Open(what) => {
                     open(&what);
                 }
+                Action::PickGuide => after.push(After::PickGuide),
                 Action::Apply => {
                     if let Err(e) = store::save("config.json", &self.app.cfg) {
                         self.app.note = Some(format!("Настройки не сохранились: {e}"));
@@ -1266,6 +1290,30 @@ fn open(what: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// The usual window for opening a file. Waits until it is closed.
+fn pick_guide(owner: HWND) -> Option<PathBuf> {
+    let filter = wide("Файлы гайда (*.build)\0*.build\0Все файлы\0*.*\0");
+    let title = wide("Какой гайд загрузить?");
+    let dir = folders().downloads;
+    let dir = dir.map(|d| wide(&d.to_string_lossy()));
+    let mut path = [0u16; 1024];
+    let mut o: OPENFILENAMEW = unsafe { zeroed() };
+    o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    o.hwndOwner = owner;
+    o.lpstrFilter = filter.as_ptr();
+    o.lpstrTitle = title.as_ptr();
+    o.lpstrInitialDir = dir.as_ref().map_or(null(), |d| d.as_ptr());
+    o.lpstrFile = path.as_mut_ptr();
+    o.nMaxFile = path.len() as u32;
+    o.Flags =
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+    if unsafe { GetOpenFileNameW(&mut o) } == 0 {
+        return None;
+    }
+    let len = path.iter().position(|c| *c == 0)?;
+    Some(OsString::from_wide(&path[..len]).into())
 }
 
 /// Documents and downloads may have been moved to another drive.

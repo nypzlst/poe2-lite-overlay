@@ -270,6 +270,7 @@ fn guides(s: &mut Shot, app: &mut App) {
     let (game, new) = (format!("{root}/game"), format!("{root}/downloads"));
     std::fs::create_dir_all(format!("{game}/BuildPlanner")).unwrap();
     std::fs::create_dir_all(&new).unwrap();
+    app.guide = Shelf::default();
     app.guide.folders = Folders {
         game: Some(game.clone().into()),
         downloads: Some(new.clone().into()),
@@ -301,6 +302,17 @@ fn guides(s: &mut Shot, app: &mut App) {
     app.guide_chosen();
     wait(app, "названия", |a| a.names_ready());
     s.save(app, "4c2-guide-variant");
+    // A guide from some other folder.
+    twin["name"] = "Fire Wall Witch".into();
+    twin["link"] = "https://example.com/witch".into();
+    let file = format!("{root}/Witch.build");
+    write(&file, twin.to_string().as_bytes(), 1);
+    app.add_guide(file.as_ref());
+    s.save(app, "4c3-guide-added");
+    app.add_guide(format!("{root}/nothing.build").as_ref());
+    s.save(app, "4c4-guide-bad-file");
+    std::fs::remove_file(format!("{game}/BuildPlanner/Witch.build")).unwrap();
+    app.note = None;
     app.guide.picked = None;
     app.guide_chosen();
     let fresh = include_str!("../tests/fixtures/guide_new.build");
@@ -310,7 +322,7 @@ fn guides(s: &mut Shot, app: &mut App) {
     wait(app, "названия", |a| a.names_ready());
     s.save(app, "4d-guide-changes");
     let bar: Vec<i32> = (400..440)
-        .filter(|x| !pulled(s, app, *x as f32, 260.0))
+        .filter(|x| !pulled(s, app, *x as f32, 450.0))
         .collect();
     println!("полоса прокрутки: {bar:?}");
     assert!(!bar.is_empty() && bar.len() < 20);

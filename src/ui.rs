@@ -1600,6 +1600,7 @@ fn dangers(ui: &mut Ui, app: &mut App) {
 
 // ---------------------------------------------------------------- guide
 
+const GUIDES: &str = "https://mobalytics.gg/poe-2/builds";
 const GET_FILE: &str = "Скачай свежий файл гайда. На Mobalytics это кнопка Download Build File \
 внизу страницы. Программа сама найдёт его в Загрузках, другие файлы там она не смотрит.";
 
@@ -1650,7 +1651,10 @@ fn guide(ui: &mut Ui, app: &mut App) {
         ui.label("Покажет, что автор поменял в гайде: какой камень вынуть и какой поставить.");
         if all.is_empty() {
             ui.label(small(GET_FILE));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| new_guide(ui, app));
         } else {
+            ui.horizontal(|ui| new_guide(ui, app));
             ui.label("Выбери файл, по которому собран твой персонаж:");
             if let Some(i) = choose_file(ui, app, "mine", "Выбрать…", &all) {
                 app.guide.take(i);
@@ -1659,7 +1663,10 @@ fn guide(ui: &mut Ui, app: &mut App) {
         }
         return;
     };
-    ui.label(small("Персонаж собран по файлу"));
+    ui.horizontal(|ui| {
+        ui.label(small("Персонаж собран по файлу"));
+        ui.with_layout(rtl(), |ui| new_guide(ui, app));
+    });
     let shown = format!("{}  ({})", mine.title, day(local(mine.time)));
     if let Some(i) = choose_file(ui, app, "mine", &shown, &all) {
         app.guide.take(i);
@@ -1858,6 +1865,19 @@ fn guide_block(ui: &mut Ui, app: &mut App, b: &Block) {
         }
     }
     ui.add_space(3.0);
+}
+
+/// Where another guide comes from: a file, or the site to look for one.
+fn new_guide(ui: &mut Ui, app: &mut App) {
+    let b = ui.button(RichText::new("Загрузить гайд").size(13.0));
+    let b = b.on_hover_text("Файл .build из любой папки. В Загрузках программа найдёт его сама.");
+    if b.clicked() {
+        app.actions.push(Action::PickGuide);
+    }
+    let b = ui.button(RichText::new("Найти на Mobalytics").size(13.0));
+    if b.on_hover_text(GUIDES).clicked() {
+        app.actions.push(Action::Open(GUIDES.into()));
+    }
 }
 
 fn guide_page(ui: &mut Ui, app: &mut App) {
