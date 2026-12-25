@@ -1736,7 +1736,7 @@ fn guide(ui: &mut Ui, app: &mut App) {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Загружаю русские названия…");
+                    ui.label("Загружаю названия…");
                 });
             }
             Some(e) => {

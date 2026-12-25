@@ -11,10 +11,12 @@ use poe2_lite_overlay::lang::Lang;
 use poe2_lite_overlay::maps::{self, Danger};
 use poe2_lite_overlay::raster::{Canvas, Painter};
 use poe2_lite_overlay::session::MapRun;
+use poe2_lite_overlay::stash::{Counted, Day, Pile};
+use poe2_lite_overlay::tabs::Kind;
 use poe2_lite_overlay::trade::{Found, Listing};
+use poe2_lite_overlay::ui;
 use poe2_lite_overlay::vision::Picture;
 use poe2_lite_overlay::wear::Wardrobe;
-use poe2_lite_overlay::{stash::Day, ui};
 
 struct Shot {
     ctx: egui::Context,
@@ -148,7 +150,11 @@ fn main() {
     app.keep_checked();
     app.item_text("Класс предмета: Валюта для размещения\nРедкость: Валюта\nСфера хаоса\n--------\nРазмер стопки: 15/20", false);
     s.save(&mut app, "4-currency");
-    if let Ok(raw) = std::fs::read("tests/local/tab.raw") {
+    // For pictures that everybody may see: nothing from a real stash.
+    let public = std::env::var("PUBLIC").is_ok();
+    if public {
+        made_up_tabs(&mut app);
+    } else if let Ok(raw) = std::fs::read("tests/local/tab.raw") {
         let n = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
         let pixels = (8..raw.len()).step_by(4).map(n).collect();
         app.tab_picture(Picture {
@@ -168,12 +174,14 @@ fn main() {
     }
     // Made-up past days, only to see the chart.
     let last = app.stash.history.pop();
+    let rich = if public { 6.5 } else { 1.0 };
     for (d, v) in [
         ("2026-12-21", 0.6),
         ("2026-12-22", 0.9),
         ("2026-12-23", 0.8),
         ("2026-12-24", 1.3),
     ] {
+        let v = v * rich;
         app.stash.history.push(Day {
             date: d.into(),
             exalted: v * 314.0,
@@ -259,6 +267,59 @@ fn guides(s: &mut Shot, app: &mut App) {
     }
 }
 
+fn made_up_tabs(app: &mut App) {
+    let tab = |kind, list: &[(&str, u32)]| Counted {
+        id: 0,
+        kind,
+        label: None,
+        time: poe2_lite_overlay::trade::now() - 240,
+        piles: list
+            .iter()
+            .map(|(id, n)| Pile {
+                ids: vec![(*id).to_owned()],
+                count: *n,
+                check: false,
+                cells: 1,
+            })
+            .collect(),
+    };
+    app.stash.tabs.clear();
+    app.stash.put(tab(
+        Kind::Grid,
+        &[("exalted", 31), ("chaos", 12), ("vaal", 25), ("regal", 14)],
+    ));
+    app.stash.put(tab(
+        Kind::Special,
+        &[
+            ("greater-essence-of-the-mind", 6),
+            ("greater-essence-of-the-body", 4),
+        ],
+    ));
+    let i = app.stash.put(tab(
+        Kind::Currency,
+        &[
+            ("divine", 3),
+            ("exalted", 164),
+            ("chaos", 41),
+            ("annul", 5),
+            ("vaal", 37),
+            ("regal", 58),
+            ("alch", 112),
+            ("gcp", 9),
+            ("transmute", 240),
+            ("aug", 195),
+        ],
+    ));
+    app.open = Some(app.stash.tabs[i].id);
+    app.tab = Tab::Stash;
+    let exalted = app.stash.total(&app.rates);
+    app.stash.history = vec![Day {
+        date: "2026-12-25".into(),
+        exalted,
+        divine: exalted / app.rates.exalted_per_divine,
+    }];
+}
+
 /// "Wear, sell or throw away" with made-up prices, without asking the site.
 fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
     let (search, guide) = (app.cfg.auto_search, std::mem::take(&mut app.guide));
@@ -269,6 +330,7 @@ fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
             amount: ex + i as f64,
             currency: "exalted".into(),
             seller: format!("seller {i}"),
+            listed: poe2_lite_overlay::trade::now() - 5000 * (i as u64 + 1),
             ..Listing::default()
         };
         Look::Done(Found {

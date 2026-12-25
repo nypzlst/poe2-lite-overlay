@@ -1,8 +1,9 @@
 [package]
 name = "poe2-lite-overlay"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2024"
 description = "Lightweight price-check and stash-value overlay for Path of Exile 2"
+license = "MIT"
 publish = false
 repository = "https://github.com/nypzlst/poe2-lite-overlay"
 
