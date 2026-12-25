@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use egui::scroll_area::ScrollSource;
 use egui::{
     Align, Color32, ColorImage, CornerRadius, DragValue, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle,
@@ -75,6 +76,8 @@ pub fn style(ctx: &egui::Context) {
 
     ctx.all_styles_mut(|s| {
         s.animation_time = 0.0;
+        // Dragging a text moves the window instead of selecting letters.
+        s.interaction.selectable_labels = false;
         s.text_styles = [
             (TextStyle::Body, 14.0),
             (TextStyle::Button, 14.0),
@@ -249,6 +252,12 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ctx, |ui| {
+            // Whatever is not a button moves the window. It comes first, so
+            // that everything else lies on top of it.
+            let all = ui.interact(ui.max_rect(), ui.id().with("move"), Sense::click_and_drag());
+            if all.drag_started_by(egui::PointerButton::Primary) {
+                app.actions.push(Action::Drag);
+            }
             outer.show(ui, |ui| {
                 ui.set_width(WIDTH - 26.0);
                 ui.set_max_height(max_height - 26.0);
@@ -333,11 +342,9 @@ fn header(ui: &mut Ui, app: &mut App) {
             {
                 app.actions.push(Action::Close);
             }
-            // The empty rest of the title row moves the window.
-            let (_, r) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
-            if r.drag_started() {
-                app.actions.push(Action::Drag);
-            }
+            // Shows that the window can be moved.
+            let (_, r) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            r.on_hover_cursor(egui::CursorIcon::Move);
         });
     });
     ui.separator();
@@ -368,21 +375,18 @@ fn price(ui: &mut Ui, app: &mut App) {
     } else {
         ui.add_space(2.0);
         let half = (ui.available_height() * 0.5).max(150.0);
-        ScrollArea::vertical()
-            .id_salt("filters")
-            .max_height(half)
-            .show(ui, |ui| {
-                if stone {
-                    ui.collapsing(
-                        small("Искать цену по свойствам"),
-                        |ui| {
-                            filters(ui, &mut c.search);
-                        },
-                    );
-                } else {
-                    filters(ui, &mut c.search);
-                }
-            });
+        scroll().id_salt("filters").max_height(half).show(ui, |ui| {
+            if stone {
+                ui.collapsing(
+                    small("Искать цену по свойствам"),
+                    |ui| {
+                        filters(ui, &mut c.search);
+                    },
+                );
+            } else {
+                filters(ui, &mut c.search);
+            }
+        });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let busy = matches!(c.look, Look::Busy) || waiting(&c.look).is_some();
@@ -760,6 +764,14 @@ fn row<R>(ui: &mut Ui, height: f32, layout: Layout, add: impl FnOnce(&mut Ui) ->
         .inner
 }
 
+/// Moves with the wheel and the bar. Pulling the content moves the window.
+fn scroll() -> ScrollArea {
+    ScrollArea::vertical().scroll_source(ScrollSource {
+        drag: false,
+        ..ScrollSource::ALL
+    })
+}
+
 fn ltr() -> Layout {
     Layout::left_to_right(Align::Center)
 }
@@ -909,7 +921,7 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
             };
             ui.label(small(format!("Найдено: {total}")));
         });
-    ScrollArea::vertical()
+    scroll()
         .id_salt("listings")
         .max_height(ui.available_height().max(120.0))
         .show(ui, |ui| {
@@ -963,7 +975,7 @@ fn stash(ui: &mut Ui, app: &mut App) {
     sparkline(ui, &app.stash.history);
 
     let mut changed = false;
-    ScrollArea::vertical()
+    scroll()
         .id_salt("stash")
         .max_height(ui.available_height())
         .show(ui, |ui| {
@@ -1550,7 +1562,7 @@ fn dangers(ui: &mut Ui, app: &mut App) {
         ui.label(small("Строка подсветит камни в тайнике по твоему списку."));
     }
     ui.add_space(4.0);
-    ScrollArea::vertical()
+    scroll()
         .id_salt("dangers")
         .max_height(ui.available_height())
         .show(ui, |ui| {
@@ -1705,9 +1717,27 @@ fn guide(ui: &mut Ui, app: &mut App) {
         no_news(ui, app, state, mine.time);
         return;
     };
+    let update = app.guide.is_update(i);
+    if !update {
+        ui.label(
+            RichText::new(if app.guide.is_variant(i) {
+                "Это не обновление, а другой вариант этого гайда."
+            } else {
+                "Это не обновление, а другой гайд."
+            })
+            .color(GOLD),
+        );
+        ui.label(small(
+            "Ниже то, что пришлось бы поменять, чтобы перейти на него.",
+        ));
+    }
     let mut taken = false;
     ui.horizontal(|ui| {
-        let b = ui.button("Я всё поменял");
+        let b = ui.button(if update {
+            "Я всё поменял"
+        } else {
+            "Я перешёл на него"
+        });
         let b = b.on_hover_text("Дальше сравнивать буду уже с этим файлом.");
         taken = b.clicked();
         guide_page(ui, app);
@@ -1725,6 +1755,11 @@ fn guide(ui: &mut Ui, app: &mut App) {
             }
         }
     });
+    if app.guide.picked.is_some() && ui.button("Убрать сравнение").clicked() {
+        app.guide.picked = None;
+        app.guide_chosen();
+        return;
+    }
     if taken {
         app.guide.finish(i);
         app.guide_chosen();
@@ -1759,9 +1794,14 @@ fn guide(ui: &mut Ui, app: &mut App) {
     } else if done == count {
         strong("Всё сделано", 16.0).color(GOOD)
     } else {
-        strong(format!("Изменений: {count}, сделано: {done}"), 16.0)
+        let what = if update {
+            "Изменений"
+        } else {
+            "Отличий"
+        };
+        strong(format!("{what}: {count}, сделано: {done}"), 16.0)
     });
-    ScrollArea::vertical()
+    scroll()
         .id_salt("guide")
         .max_height(ui.available_height())
         .show(ui, |ui| {
@@ -1891,7 +1931,7 @@ fn session(ui: &mut Ui, app: &mut App) {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs(10));
     let stats = app.session.stats();
-    ScrollArea::vertical()
+    scroll()
         .id_salt("session")
         .max_height(ui.available_height())
         .show(ui, |ui| {
@@ -2091,7 +2131,7 @@ fn rates(ui: &mut Ui, app: &mut App) {
         ui.label("Ничего не нашлось");
     }
     let h = ui.available_height().max(200.0);
-    ScrollArea::vertical()
+    scroll()
         .max_height(h)
         .show_rows(ui, 20.0, rows.len(), |ui, range| {
             ui.set_width(ui.available_width());
@@ -2118,142 +2158,152 @@ fn rates(ui: &mut Ui, app: &mut App) {
 
 fn settings(ui: &mut Ui, app: &mut App) {
     let mut apply = false;
-    ScrollArea::vertical()
-        .max_height(ui.available_height())
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label("Лига");
-                let mut pick = app.cfg.league.clone();
-                egui::ComboBox::from_id_salt("league")
-                    .width(260.0)
-                    .selected_text(&pick)
-                    .show_ui(ui, |ui| {
-                        for l in &app.leagues {
-                            ui.selectable_value(&mut pick, l.clone(), l);
-                        }
-                    });
-                if pick != app.cfg.league {
-                    app.set_league(pick);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Язык игры")
-                    .on_hover_text("Меняется и сам, когда проверяешь вещь на другом языке.");
-                for l in [Lang::Ru, Lang::En] {
-                    if ui.selectable_label(app.cfg.lang == l, l.title()).clicked() {
-                        app.set_language(l);
+    scroll().max_height(ui.available_height()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label("Лига");
+            let mut pick = app.cfg.league.clone();
+            egui::ComboBox::from_id_salt("league")
+                .width(260.0)
+                .selected_text(&pick)
+                .show_ui(ui, |ui| {
+                    for l in &app.leagues {
+                        ui.selectable_value(&mut pick, l.clone(), l);
                     }
+                });
+            if pick != app.cfg.league {
+                app.set_league(pick);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Язык игры")
+                .on_hover_text("Меняется и сам, когда проверяешь вещь на другом языке.");
+            for l in [Lang::Ru, Lang::En] {
+                if ui.selectable_label(app.cfg.lang == l, l.title()).clicked() {
+                    app.set_language(l);
                 }
-            });
-            apply |= ui
-                .checkbox(&mut app.cfg.instant_only, "Только мгновенный выкуп")
-                .changed();
-            apply |= ui
-                .checkbox(
-                    &mut app.cfg.auto_search,
-                    "Искать сразу после нажатия клавиши",
-                )
-                .changed();
-            ui.horizontal(|ui| {
-                ui.label("Искать от");
-                let r = ui.add(
-                    DragValue::new(&mut app.cfg.min_percent)
-                        .range(50..=100)
-                        .suffix("%"),
-                );
-                apply |= r.drag_stopped() || r.lost_focus();
-                ui.label("значения свойства");
-            });
-            ui.horizontal(|ui| {
-                ui.label("Выкидывать вещи дешевле");
-                let r = ui.add(number(&mut app.cfg.junk).speed(0.1).range(0.0..=1e6));
-                apply |= r.drag_stopped() || r.lost_focus();
-                ui.label("возв.");
-            });
-            ui.horizontal(|ui| {
-                ui.label("Размер окна");
-                for (s, t) in [(0.85, "меньше"), (1.0, "обычный"), (1.2, "больше")]
+            }
+        });
+        apply |= ui
+            .checkbox(&mut app.cfg.instant_only, "Только мгновенный выкуп")
+            .changed();
+        apply |= ui
+            .checkbox(
+                &mut app.cfg.auto_search,
+                "Искать сразу после нажатия клавиши",
+            )
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Искать от");
+            let r = ui.add(
+                DragValue::new(&mut app.cfg.min_percent)
+                    .range(50..=100)
+                    .suffix("%"),
+            );
+            apply |= r.drag_stopped() || r.lost_focus();
+            ui.label("значения свойства");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Выкидывать вещи дешевле");
+            let r = ui.add(number(&mut app.cfg.junk).speed(0.1).range(0.0..=1e6));
+            apply |= r.drag_stopped() || r.lost_focus();
+            ui.label("возв.");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Размер окна");
+            for (s, t) in [(0.85, "меньше"), (1.0, "обычный"), (1.2, "больше")] {
+                if ui
+                    .selectable_label((app.cfg.scale - s).abs() < 0.01, t)
+                    .clicked()
                 {
+                    app.cfg.scale = s;
+                    apply = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if app.cfg.place.is_some() {
+                ui.label("Окно открывается там, где ты его оставил");
+                if ui.button(RichText::new("Сбросить").size(13.0)).clicked() {
+                    app.cfg.place = None;
+                    apply = true;
+                }
+            } else {
+                ui.label(small(
+                    "Окно можно перетащить за любое пустое место, оно запомнит, где стоит.",
+                ));
+            }
+        });
+        let mut auto = app.autostart;
+        if ui
+            .checkbox(&mut auto, "Запускать вместе с Windows")
+            .changed()
+        {
+            app.actions.push(Action::Autostart(auto));
+        }
+        apply |= ui
+            .checkbox(&mut app.cfg.auto_update, "Обновлять автоматически")
+            .changed();
+        apply |= ui
+            .checkbox(&mut app.cfg.read_log, "Читать журнал игры для статистики")
+            .on_hover_text(LOG_USE)
+            .changed();
+        ui.add_space(6.0);
+        section(ui, "Клавиши", None);
+        for s in Slot::ALL {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(s.title()).size(13.0));
+                ui.with_layout(rtl(), |ui| {
+                    let on = app.rebinding == Some(s);
+                    let t = if on {
+                        "нажми сочетание…".into()
+                    } else {
+                        app.cfg.key(s).label()
+                    };
                     if ui
-                        .selectable_label((app.cfg.scale - s).abs() < 0.01, t)
+                        .add_sized(vec2(150.0, 24.0), egui::Button::new(t).selected(on))
                         .clicked()
                     {
-                        app.cfg.scale = s;
-                        apply = true;
+                        app.rebinding = if on { None } else { Some(s) };
                     }
-                }
-            });
-            let mut auto = app.autostart;
-            if ui
-                .checkbox(&mut auto, "Запускать вместе с Windows")
-                .changed()
-            {
-                app.actions.push(Action::Autostart(auto));
-            }
-            apply |= ui
-                .checkbox(&mut app.cfg.auto_update, "Обновлять автоматически")
-                .changed();
-            apply |= ui
-                .checkbox(&mut app.cfg.read_log, "Читать журнал игры для статистики")
-                .on_hover_text(LOG_USE)
-                .changed();
-            ui.add_space(6.0);
-            section(ui, "Клавиши", None);
-            for s in Slot::ALL {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(s.title()).size(13.0));
-                    ui.with_layout(rtl(), |ui| {
-                        let on = app.rebinding == Some(s);
-                        let t = if on {
-                            "нажми сочетание…".into()
-                        } else {
-                            app.cfg.key(s).label()
-                        };
-                        if ui
-                            .add_sized(vec2(150.0, 24.0), egui::Button::new(t).selected(on))
-                            .clicked()
-                        {
-                            app.rebinding = if on { None } else { Some(s) };
-                        }
-                    });
                 });
-            }
-            ui.label(small(
-                "Нужны Ctrl или Alt, либо клавиша F1–F24. Esc закрывает окно.",
-            ));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Папка с данными").clicked() {
-                    app.actions
-                        .push(Action::Open(crate::store::dir().display().to_string()));
-                }
-                if ui.button("Выйти из программы").clicked() {
-                    app.actions.push(Action::Quit);
-                }
             });
-            ui.horizontal(|ui| {
-                ui.label(small(format!("Версия {}", update::VERSION)));
-                let idle = !matches!(app.update, Update::Busy | Update::Ready(_));
-                let b = egui::Button::new(RichText::new("Проверить обновления").size(12.0));
-                if ui.add_enabled(idle, b).clicked() {
-                    app.check_updates(true);
-                }
-                match &app.update {
-                    Update::Busy => _ = ui.label(small("Проверяю…")),
-                    Update::Current => _ = ui.label(small("Новее пока нет")),
-                    _ => {}
-                }
-            });
-            if let Update::Failed(e) = &app.update {
-                let text = format!("Обновление не удалось: {e}");
-                ui.label(RichText::new(text).size(12.0).color(BAD));
+        }
+        ui.label(small(
+            "Нужны Ctrl или Alt, либо клавиша F1–F24. Esc закрывает окно.",
+        ));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Папка с данными").clicked() {
+                app.actions
+                    .push(Action::Open(crate::store::dir().display().to_string()));
             }
-            // Wording required by the GGG developer policy.
-            ui.label(small(
-                "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.",
-            ));
+            if ui.button("Выйти из программы").clicked() {
+                app.actions.push(Action::Quit);
+            }
         });
+        ui.horizontal(|ui| {
+            ui.label(small(format!("Версия {}", update::VERSION)));
+            let idle = !matches!(app.update, Update::Busy | Update::Ready(_));
+            let b = egui::Button::new(RichText::new("Проверить обновления").size(12.0));
+            if ui.add_enabled(idle, b).clicked() {
+                app.check_updates(true);
+            }
+            match &app.update {
+                Update::Busy => _ = ui.label(small("Проверяю…")),
+                Update::Current => _ = ui.label(small("Новее пока нет")),
+                _ => {}
+            }
+        });
+        if let Update::Failed(e) = &app.update {
+            let text = format!("Обновление не удалось: {e}");
+            ui.label(RichText::new(text).size(12.0).color(BAD));
+        }
+        // Wording required by the GGG developer policy.
+        ui.label(small(
+            "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.",
+        ));
+    });
     if apply {
         app.actions.push(Action::Apply);
     }

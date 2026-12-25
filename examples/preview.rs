@@ -2,8 +2,8 @@
 //! `cargo run --example preview -- <out-dir>`
 use std::time::{Duration, Instant};
 
-use egui::{Event, Pos2, RawInput, Rect, ViewportId, vec2};
-use poe2_lite_overlay::app::{App, Look, Tab, Update};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2};
+use poe2_lite_overlay::app::{Action, App, Look, Tab, Update};
 use poe2_lite_overlay::guide::{Folders, Shelf};
 use poe2_lite_overlay::item;
 use poe2_lite_overlay::killers::{Diary, Stone};
@@ -150,6 +150,7 @@ fn main() {
     app.keep_checked();
     app.item_text("Класс предмета: Валюта для размещения\nРедкость: Валюта\nСфера хаоса\n--------\nРазмер стопки: 15/20", false);
     s.save(&mut app, "4-currency");
+    dragging(&mut s, &mut app);
     // For pictures that everybody may see: nothing from a real stash.
     let public = std::env::var("PUBLIC").is_ok();
     if public {
@@ -207,6 +208,56 @@ fn main() {
 
 /// A made-up guide and its next version. With `GUIDES` set to a folder with
 /// `old` and `new` in it, the last pictures use the files from there.
+/// Presses the button at `from`, goes `by` down and lets go. Was the window
+/// moved or closed by that?
+fn pull(s: &mut Shot, app: &mut App, from: Pos2, by: f32) -> (bool, bool) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    app.actions.clear();
+    s.frame(app, vec![Event::PointerMoved(from)], None);
+    s.frame(app, vec![button(from, true)], None);
+    for i in 1..=5 {
+        let p = from + vec2(0.0, by * i as f32 / 5.0);
+        s.frame(app, vec![Event::PointerMoved(p)], None);
+    }
+    s.frame(app, vec![button(from + vec2(0.0, by), false)], None);
+    s.frame(app, vec![], None);
+    let got = std::mem::take(&mut app.actions);
+    let has = |f: fn(&Action) -> bool| got.iter().any(f);
+    (
+        has(|a| matches!(a, Action::Drag)),
+        has(|a| matches!(a, Action::Close)),
+    )
+}
+
+fn pulled(s: &mut Shot, app: &mut App, x: f32, y: f32) -> bool {
+    pull(s, app, pos2(x, y), 40.0).0
+}
+
+/// Pulling a text or an empty place moves the window; buttons, numbers and
+/// the scroll bar keep working.
+fn dragging(s: &mut Shot, app: &mut App) {
+    let close = pos2(420.0, 22.0);
+    for tab in [Tab::Settings, Tab::Stash, Tab::Rates, Tab::Price] {
+        app.tab = tab;
+        assert_eq!(pull(s, app, pos2(6.0, 300.0), 40.0), (true, false), "край");
+        assert_eq!(
+            pull(s, app, pos2(6.0, 300.0), 0.0),
+            (false, false),
+            "щелчок"
+        );
+        assert_eq!(pull(s, app, close, 0.0), (false, true), "крестик");
+    }
+    app.tab = Tab::Settings;
+    let hits = (60..900).step_by(12).map(|y| pos2(60.0, y as f32));
+    let moved = hits.filter(|p| pull(s, app, *p, 40.0).0).count();
+    assert_eq!(moved, 70, "за текст и кнопки");
+}
+
 fn guides(s: &mut Shot, app: &mut App) {
     let day = |d: u64| std::time::SystemTime::now() - Duration::from_secs(d * 86_400);
     let write = |path: &str, text: &[u8], d: u64| {
@@ -238,12 +289,31 @@ fn guides(s: &mut Shot, app: &mut App) {
     app.guide.take(0);
     app.guide_chosen();
     s.save(app, "4c-guide-old");
+    // Another variant from the same page, downloaded together with it.
+    let mut twin: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/guide_new.build")).unwrap();
+    twin["name"] = "Bolt for bosses".into();
+    let file = format!("{game}/BuildPlanner/Bosses.build");
+    write(&file, twin.to_string().as_bytes(), 14);
+    again();
+    app.refresh_guide();
+    app.guide.picked = Some(file.into());
+    app.guide_chosen();
+    wait(app, "названия", |a| a.names_ready());
+    s.save(app, "4c2-guide-variant");
+    app.guide.picked = None;
+    app.guide_chosen();
     let fresh = include_str!("../tests/fixtures/guide_new.build");
     write(&format!("{new}/Bolt.build"), fresh.as_bytes(), 0);
     again();
     app.refresh_guide();
     wait(app, "названия", |a| a.names_ready());
     s.save(app, "4d-guide-changes");
+    let bar: Vec<i32> = (400..440)
+        .filter(|x| !pulled(s, app, *x as f32, 260.0))
+        .collect();
+    println!("полоса прокрутки: {bar:?}");
+    assert!(!bar.is_empty() && bar.len() < 20);
     let keys: Vec<String> = app
         .changes
         .iter()

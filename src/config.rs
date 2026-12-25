@@ -82,6 +82,9 @@ pub struct Config {
     pub auto_search: bool,
     pub min_percent: u32,
     pub scale: f32,
+    /// Where the player has put the window, in pixels of the screen. `None`
+    /// is beside the inventory or the stash, whichever is under the mouse.
+    pub place: Option<(i32, i32)>,
     pub account: String,
     pub auto_update: bool,
     /// The player allowed reading the game's own log.
@@ -110,6 +113,7 @@ impl Default for Config {
             auto_search: true,
             min_percent: 90,
             scale: 1.0,
+            place: None,
             account: String::new(),
             auto_update: true,
             read_log: false,

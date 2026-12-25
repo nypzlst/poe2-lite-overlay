@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::pictures::Book;
+use crate::pictures::{Book, Match};
 use crate::vision::{BASE, Number, Picture, Reader, SLOTS, locate};
 
 /// Sizes below were measured in a window of this height and scale with it.
@@ -416,6 +416,12 @@ fn by_mark(ids: Vec<String>, marks: usize) -> Vec<String> {
     if fit.is_empty() { ids } else { fit }
 }
 
+/// Without a stack size it may be an amulet that only resembles something:
+/// one did at 0.81, while real things reach 0.86 and nothing else comes close.
+fn believable(m: &Match) -> bool {
+    m.score >= if m.sure { 0.85 } else { 0.92 }
+}
+
 fn put(all: &mut Vec<Stack>, new: Stack) {
     match all.iter_mut().find(|s| s.ids == new.ids) {
         Some(s) => {
@@ -510,8 +516,11 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
             (None, None) => {}
             (None, Some(n)) => strangers += usize::from(n.sure),
             (Some(m), _) if m.ids.is_empty() => {}
+            (Some(m), None) if !believable(&m) => {}
             (Some(m), n) => {
-                let sure = m.sure && n.as_ref().is_some_and(|n| n.sure);
+                // Only their level is written on these, at the bottom.
+                let single = m.ids.iter().all(|i| i.ends_with("-wombgift"));
+                let sure = m.sure && n.as_ref().map_or(single, |n| n.sure);
                 put(
                     &mut stacks,
                     Stack {
@@ -729,5 +738,20 @@ mod tests {
         assert_eq!(by_mark(ids(), 2), ["greater-exalted-orb"]);
         // Nothing perfect in this list: better to ask than to guess.
         assert_eq!(by_mark(ids(), 3).len(), 2);
+    }
+
+    #[test]
+    fn a_look_alike_without_a_number_is_no_stack() {
+        let found = |score, sure| {
+            believable(&Match {
+                ids: vec!["a".into()],
+                score,
+                sure,
+            })
+        };
+        // An amulet taken for an essence, a wombgift, an unreadable rune.
+        assert!(!found(0.813, false));
+        assert!(found(0.865, true));
+        assert!(found(0.96, false) && !found(0.87, false));
     }
 }

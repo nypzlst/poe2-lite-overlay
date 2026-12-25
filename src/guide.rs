@@ -929,9 +929,26 @@ impl Shelf {
 
     /// The game follows another build than the one kept here.
     pub fn elsewhere(&self) -> Option<usize> {
-        let (i, own) = (self.active_file()?, self.own.as_ref()?);
+        let (i, own, mine) = (self.active_file()?, self.own.as_ref()?, self.mine.as_ref()?);
+        let f = &self.files[i];
+        // Of the same guide it is another variant only if both came together;
+        // otherwise it is an older or a newer version of what is kept.
+        let variant = f.title() != mine.title && f.time.abs_diff(mine.time) <= LATER;
+        let other = !own.related(&f.guide) || variant;
+        (other && !own.same(&f.guide)).then_some(i)
+    }
+
+    /// Something newer from the same author, not just another build.
+    pub fn is_update(&self, i: usize) -> bool {
+        let f = &self.files[i];
+        let own = self.own.as_ref().zip(self.mine.as_ref());
+        own.is_some_and(|(o, m)| o.related(&f.guide) && f.time > m.time + LATER)
+    }
+
+    /// Another variant on the page of the player's guide.
+    pub fn is_variant(&self, i: usize) -> bool {
         let g = &self.files[i].guide;
-        (!own.related(g) && !own.same(g)).then_some(i)
+        self.own.as_ref().is_some_and(|o| o.related(g))
     }
 
     /// Files worth comparing with, newest first.
@@ -1368,6 +1385,7 @@ mod tests {
             .unwrap();
         s.picked = Some(s.files[j].path.clone());
         assert_eq!(s.state(), State::Newer(j));
+        assert!(s.is_update(i) && s.is_update(j));
         s.picked = None;
 
         s.install(i).unwrap();
@@ -1423,6 +1441,38 @@ mod tests {
         };
         assert_eq!(look(&mut again), State::Newer(0));
         assert_eq!(again.elsewhere(), None);
+    }
+
+    #[test]
+    fn variants_that_came_together_are_no_update() {
+        let (d, mut s) = Disk::new("guide-variants");
+        let write = |name: &str, supports: &[&str], time| {
+            let file = format!("game/BuildPlanner/{name}.build");
+            d.write(&file, &variant(name, supports), time);
+        };
+        write("Snap", &["SupportGemIcicle"], 1_000_000);
+        write("Crit", &["SupportGemSpellEcho"], 1_000_001);
+        d.choose(&["Snap.build"]);
+        assert_eq!(look(&mut s), State::Waiting);
+        assert_eq!(s.elsewhere(), None);
+        let crit = s.files.iter().position(|f| f.title() == "Crit").unwrap();
+        assert!(s.is_variant(crit) && !s.is_update(crit));
+
+        // The game has the other one switched on.
+        d.choose(&["Crit.build"]);
+        assert_eq!(look(&mut s), State::Waiting);
+        assert_eq!(s.elsewhere(), Some(crit));
+        s.take(crit);
+        assert_eq!(s.elsewhere(), None);
+
+        // An old file left in the game is no other build.
+        write("Crit new", &["SupportGemMagnifiedEffect"], 2_000_000);
+        let State::Newer(i) = look(&mut s) else {
+            panic!()
+        };
+        s.finish(i);
+        look(&mut s);
+        assert_eq!(s.elsewhere(), None);
     }
 
     #[test]

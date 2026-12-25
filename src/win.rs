@@ -306,6 +306,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                     PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                    HOST.with(|h| {
+                        if let Ok(mut h) = h.try_borrow_mut()
+                            && let Some(h) = h.as_mut()
+                        {
+                            h.dropped();
+                        }
+                    });
                 }
                 After::Focus(to) => {
                     SetForegroundWindow(to);
@@ -480,6 +487,7 @@ impl Host {
                     egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => {
                         IDC_SIZEWE
                     }
+                    egui::CursorIcon::Move => IDC_SIZEALL,
                     _ => IDC_ARROW,
                 };
                 unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
@@ -856,10 +864,13 @@ impl Host {
             } else {
                 x + side + gap
             };
-            self.origin = (
+            let beside = (
                 px.clamp(x, x + (w - pw).max(0)),
                 y + (h as f32 * 0.03) as i32,
             );
+            // The monitor it was left on may be gone by now.
+            let kept = self.app.cfg.place.filter(|p| on_screen(*p, pw, scale));
+            self.origin = kept.unwrap_or(beside);
         }
         self.visible = true;
         self.set_esc();
@@ -986,6 +997,26 @@ impl Host {
         (again, changed)
     }
 
+    /// The player has let go of the window: it opens here from now on.
+    fn dropped(&mut self) {
+        let mut r: RECT = unsafe { zeroed() };
+        if !self.visible || unsafe { GetWindowRect(self.hwnd, &mut r) } == 0 {
+            return;
+        }
+        let at = (r.left, r.top);
+        if at == self.origin {
+            return;
+        }
+        self.origin = at;
+        if !on_screen(at, self.surface.w, self.scale) {
+            // Its title must stay within reach.
+            self.origin.1 = monitor(&r).map_or(0, |m| at.1.max(m.top));
+            self.present();
+        }
+        self.app.cfg.place = Some(self.origin);
+        let _ = store::save("config.json", &self.app.cfg);
+    }
+
     fn present(&self) {
         let size = SIZE {
             cx: self.surface.w,
@@ -1053,6 +1084,35 @@ impl Host {
             self.origin = (r.left, r.top);
         }
     }
+}
+
+/// The monitor that shows most of it, or the nearest one.
+fn monitor(r: &RECT) -> Option<RECT> {
+    unsafe {
+        let mut m: MONITORINFO = zeroed();
+        m.cbSize = size_of::<MONITORINFO>() as u32;
+        let ok = GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut m) != 0;
+        ok.then_some(m.rcMonitor)
+    }
+}
+
+/// Is there enough of the window's title on some monitor to take hold of?
+fn on_screen((x, y): (i32, i32), width: i32, scale: f32) -> bool {
+    let part = |v: f32| (v * scale) as i32;
+    let title = RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + part(40.0),
+    };
+    monitor(&title).is_some_and(|m| within(&title, &m, part(80.0)))
+}
+
+/// `title` is as high as the monitor `m` lets it be, and at least `least`
+/// pixels of its width can be seen.
+fn within(title: &RECT, m: &RECT, least: i32) -> bool {
+    let wide = title.right.min(m.right) - title.left.max(m.left);
+    wide >= least && title.top >= m.top && title.bottom <= m.bottom
 }
 
 fn program_folder(hwnd: HWND) -> Option<String> {
@@ -1325,6 +1385,23 @@ fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_out_of_reach_is_noticed() {
+        let r = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let screen = r(0, 0, 1920, 1080);
+        let at = |x, y| within(&r(x, y, x + 440, y + 40), &screen, 80);
+        assert!(at(0, 0) && at(1480, 900));
+        // Partly outside is fine as long as it can be pulled back.
+        assert!(at(-350, 10) && at(1830, 10));
+        assert!(!at(-400, 10) && !at(1900, 10));
+        assert!(!at(500, -5) && !at(500, 1060));
+    }
 
     #[test]
     fn black_bars_are_told_from_dark_places() {
