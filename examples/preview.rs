@@ -144,11 +144,20 @@ fn main() {
     if let Ok(raw) = std::fs::read("tests/local/tab.raw") {
         let n = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
         let pixels = (8..raw.len()).step_by(4).map(n).collect();
-        app.tab_picture(&Picture {
+        app.tab_picture(Picture {
             width: n(0) as usize,
             height: n(4) as usize,
             pixels,
         });
+        wait(&mut app, "картинки", |a| a.book_busy.is_none());
+    }
+    // A folder with screenshots of other tabs.
+    if let Ok(shots) = std::env::var("SHOTS") {
+        for f in shots.split(';') {
+            let p = Picture::from_bmp(&std::fs::read(f).unwrap()).unwrap();
+            app.tab_picture(p);
+            println!("{f}: {:?}", app.note);
+        }
     }
     // Made-up past days, only to see the chart.
     let last = app.stash.history.pop();
@@ -252,9 +261,10 @@ fn session(s: &mut Shot, app: &mut App) {
     std::fs::create_dir_all(format!("{game}/logs")).unwrap();
     std::fs::write(format!("{game}/logs/Client.txt"), LOG).unwrap();
     app.cfg.game_dir = game;
-    app.session.base.clone_from(&app.stash.shot);
+    let first = app.stash.tabs.iter().map(|t| (t.id, t.shot()));
+    app.session.bases = first.collect();
     s.save(app, "5b-session-first");
-    if let Some(b) = &mut app.session.base {
+    for (_, b) in &mut app.session.bases {
         b.time -= 72 * 60;
         for (i, (_, n)) in b.counts.iter_mut().enumerate() {
             *n = if i % 5 == 2 {

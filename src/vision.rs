@@ -1,14 +1,15 @@
-//! Reads stack counts from a screenshot of the currency tab.
+//! Reads stack counts from a screenshot of the stash: white digits with a
+//! black outline in the top-left corner of every cell.
 //!
-//! The tab has a fixed layout, so only digits have to be recognised: white
-//! glyphs with a black outline in the top-left corner of every slot.
+//! The currency tab has a fixed layout, so there only digits have to be
+//! recognised; the other tabs are in `tabs`.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 /// Slot positions were measured at this window height; the UI scales with it.
-const BASE: f32 = 1080.0;
+pub const BASE: f32 = 1080.0;
 const GW: usize = 8;
 const GH: usize = 12;
 /// Brightness from which a pixel can belong to a digit. Low values glue
@@ -67,6 +68,36 @@ pub struct Picture {
     pub pixels: Vec<u32>,
 }
 
+impl Picture {
+    /// Outside the picture its edge goes on.
+    pub fn at(&self, x: i32, y: i32) -> [u8; 3] {
+        let x = x.clamp(0, self.width as i32 - 1) as usize;
+        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        let [_, r, g, b] = self.pixels[y * self.width + x].to_be_bytes();
+        [r, g, b]
+    }
+
+    /// Reads what `store::save_picture` has written.
+    pub fn from_bmp(b: &[u8]) -> Option<Self> {
+        let n = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+        let (from, w, h) = (n(10)? as usize, n(18)?, n(22)?);
+        // Only its own kind: 32 bits, rows from top to bottom.
+        if !b.starts_with(b"BM") || b.get(28)? != &32 || w <= 0 || h >= 0 {
+            return None;
+        }
+        let (width, height) = (w as usize, h.unsigned_abs() as usize);
+        let data = b.get(from..from + width * height * 4)?;
+        Some(Self {
+            width,
+            height,
+            pixels: data
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Glyph {
     pub digit: u8,
@@ -76,8 +107,7 @@ pub struct Glyph {
 }
 
 #[derive(Clone, Debug)]
-pub struct Reading {
-    pub id: &'static str,
+pub struct Number {
     pub count: u32,
     /// False when a digit looked unfamiliar and the user should check it.
     pub sure: bool,
@@ -109,10 +139,7 @@ impl<'a> Patch<'a> {
     }
 
     fn at(&self, x: i32, y: i32) -> [u8; 3] {
-        let x = (self.x + x).clamp(0, self.p.width as i32 - 1) as usize;
-        let y = (self.y + y).clamp(0, self.p.height as i32 - 1) as usize;
-        let [_, r, g, b] = self.p.pixels[y * self.p.width + x].to_be_bytes();
-        [r, g, b]
+        self.p.at(self.x + x, self.y + y)
     }
 
     /// The weakest channel: high only for white and grey.
@@ -248,36 +275,29 @@ impl Reader {
             .unwrap_or((0, 0.0))
     }
 
-    /// `None` when the picture does not show the currency tab.
-    pub fn read(&self, p: &Picture) -> Option<Vec<Reading>> {
-        if p.width == 0 || p.height == 0 {
-            return None;
-        }
-        let (dx, dy) = locate(p)?;
-        Some(
-            SLOTS
-                .iter()
-                .filter_map(|&(x, y, id)| self.slot(p, x + dx, y + dy, id))
-                .collect(),
-        )
-    }
-
-    fn slot(&self, p: &Picture, x: i32, y: i32, id: &'static str) -> Option<Reading> {
+    /// The number of a cell given by its centre in the picture. `k` is the
+    /// scale of the digits against a 1080 px high window.
+    pub fn number(&self, p: &Picture, cx: f32, cy: f32, k: f32) -> Option<Number> {
+        // Wide enough for five digits; origin 24 px up and left of the centre.
+        let patch = Patch {
+            p,
+            x: (cx - 24.0 * k).round() as i32,
+            y: (cy - 24.0 * k).round() as i32,
+            w: (40.0 * k).round() as i32,
+            h: (20.0 * k).round() as i32,
+        };
         WHITE
             .into_iter()
-            .filter_map(|w| self.slot_at(p, x, y, id, w))
+            .filter_map(|w| self.number_at(&patch, k, w))
             .max_by_key(|r| (r.sure, r.glyphs.len()))
     }
 
-    fn slot_at(&self, p: &Picture, x: i32, y: i32, id: &'static str, white: u8) -> Option<Reading> {
-        let k = p.height as f32 / BASE;
-        // Wide enough for five digits; origin 24 px up and left of the centre.
-        let patch = Patch::cut(p, k, x - 24, y - 24, 40, 20);
+    fn number_at(&self, patch: &Patch<'_>, k: f32, white: u8) -> Option<Number> {
         let gap = (2.0 * k).round() as i32;
         let (mut count, mut sure) = (0u32, true);
         let mut glyphs: Vec<Glyph> = vec![];
         let mut end = 0;
-        for b in blobs(&patch, white) {
+        for b in blobs(patch, white) {
             let (w, h) = ((b.x1 - b.x0) as f32 / k, (b.y1 - b.y0) as f32 / k);
             let near = if glyphs.is_empty() {
                 b.x0 as f32 <= 9.0 * k
@@ -296,13 +316,13 @@ impl Reader {
             {
                 continue;
             }
-            let mut g = glyph(&patch, &b, k);
+            let mut g = glyph(patch, &b, k);
             let (digit, score) = self.classify(&g);
             if score < MAYBE {
                 // Either an unknown digit or a bright piece of the icon. Next
                 // to a number it may be a lost digit: never trust the rest.
                 sure &= glyphs.is_empty();
-                if !outlined(&patch, &b) {
+                if !outlined(patch, &b) {
                     continue;
                 }
                 sure = false;
@@ -316,8 +336,7 @@ impl Reader {
                 break;
             }
         }
-        (!glyphs.is_empty()).then_some(Reading {
-            id,
+        (!glyphs.is_empty()).then_some(Number {
             count,
             sure,
             glyphs,
@@ -326,7 +345,7 @@ impl Reader {
 
     /// The user corrected a number: remember digits we got wrong or barely
     /// recognised. Returns true if there is something new to save.
-    pub fn learn(&mut self, r: &Reading, actual: u32) -> bool {
+    pub fn learn(&mut self, r: &Number, actual: u32) -> bool {
         let digits: Vec<u8> = actual.to_string().bytes().map(|b| b - b'0').collect();
         if digits.len() != r.glyphs.len() {
             return false;
@@ -373,8 +392,9 @@ fn frame(p: &Picture, k: f32, x: i32, y: i32) -> [i32; 4] {
 }
 
 /// Finds the tab by the frames of its slots. Returns its shift from the
-/// expected place, or `None` if this is some other screen.
-fn locate(p: &Picture) -> Option<(i32, i32)> {
+/// expected place, or `None` if this is some other screen. `down` is how much
+/// lower than usual the whole tab hangs.
+pub fn locate(p: &Picture, down: i32) -> Option<(i32, i32)> {
     let k = p.height as f32 / BASE;
     let score = |dx: i32, dy: i32| -> i32 {
         let lines = SLOTS
@@ -383,8 +403,8 @@ fn locate(p: &Picture) -> Option<(i32, i32)> {
         lines.map(|v| v.clamp(-150, 150)).sum()
     };
     let (dx, dy) = (-SLACK..=SLACK)
-        .flat_map(|dy| (-SLACK..=SLACK).map(move |dx| (dx, dy)))
-        .max_by_key(|&(dx, dy)| (score(dx, dy), -(dx.abs() + dy.abs())))?;
+        .flat_map(|dy| (-SLACK..=SLACK).map(move |dx| (dx, dy + down)))
+        .max_by_key(|&(dx, dy)| (score(dx, dy), -(dx.abs() + (dy - down).abs())))?;
     let framed = SLOTS
         .iter()
         .filter(|&&(x, y, _)| {
@@ -470,12 +490,23 @@ mod tests {
         }
     }
 
+    /// Every filled slot of the currency tab.
+    fn read(r: &Reader, p: &Picture) -> Option<Vec<(&'static str, Number)>> {
+        let (dx, dy) = locate(p, 0)?;
+        let k = p.height as f32 / BASE;
+        let slot = |&(x, y, id): &(i32, i32, &'static str)| {
+            let at = |v: i32| v as f32 * k;
+            Some((id, r.number(p, at(x + dx), at(y + dy), k)?))
+        };
+        Some(SLOTS.iter().filter_map(slot).collect())
+    }
+
     #[test]
     fn reads_every_digit_at_common_resolutions() {
         let want = [(0, 75), (3, 143), (12, 609), (20, 8), (33, 2)];
         for h in [1080, 1200, 1440, 2160] {
-            let got = Reader::new(vec![]).read(&tab(h, &want)).expect("tab");
-            let got: Vec<_> = got.iter().map(|r| (r.id, r.count)).collect();
+            let got = read(&Reader::new(vec![]), &tab(h, &want)).expect("tab");
+            let got: Vec<_> = got.iter().map(|(id, r)| (*id, r.count)).collect();
             let want: Vec<_> = want.iter().map(|(s, n)| (SLOTS[*s].2, *n)).collect();
             assert_eq!(got, want, "высота {h}");
         }
@@ -488,7 +519,7 @@ mod tests {
             height: 1080,
             pixels: vec![0xff20_2020; 660 * 1080],
         };
-        assert!(Reader::new(vec![]).read(&blank).is_none());
+        assert!(locate(&blank, 0).is_none());
     }
 
     #[test]
@@ -496,11 +527,11 @@ mod tests {
         let mut r = Reader::new(vec![]);
         r.known.retain(|g| g.digit != 6);
         let pic = tab(1080, &[(0, 6)]);
-        let first = r.read(&pic).unwrap();
-        assert!(first.is_empty() || !first[0].sure || first[0].count != 6);
-        if let Some(f) = first.first() {
+        let first = read(&r, &pic).unwrap();
+        assert!(first.is_empty() || !first[0].1.sure || first[0].1.count != 6);
+        if let Some((_, f)) = first.first() {
             assert!(r.learn(f, 6));
-            let again = &r.read(&pic).unwrap()[0];
+            let again = &read(&r, &pic).unwrap()[0].1;
             assert!(again.sure && again.count == 6);
             assert_eq!(r.learned().len(), 1);
         }
@@ -532,10 +563,11 @@ mod tests {
     fn finds_a_shifted_tab() {
         let pic = tab(1080, &[(0, 75), (20, 8)]);
         for (dx, dy) in [(0, 0), (5, -4), (-3, 6)] {
-            assert_eq!(locate(&shifted(&pic, dx, dy)), Some((dx, dy)));
+            assert_eq!(locate(&shifted(&pic, dx, dy), 0), Some((dx, dy)));
         }
         // Too far away to be the same layout.
-        assert_eq!(locate(&shifted(&pic, 22, 12)), None);
+        assert_eq!(locate(&shifted(&pic, 22, 12), 0), None);
+        assert_eq!(locate(&shifted(&pic, 2, 40), 37), Some((2, 40)));
     }
 
     /// The author's own screenshot is not in the repository; the check runs
@@ -545,8 +577,8 @@ mod tests {
         let Some(pic) = local("tab") else {
             return;
         };
-        let got = Reader::new(vec![]).read(&pic).expect("tab");
-        let list: Vec<_> = got.iter().map(|r| (r.id, r.count)).collect();
+        let got = read(&Reader::new(vec![]), &pic).expect("tab");
+        let list: Vec<_> = got.iter().map(|(id, r)| (*id, r.count)).collect();
         let want = [
             ("transmute", 75),
             ("greater-orb-of-transmutation", 27),
@@ -571,18 +603,15 @@ mod tests {
             ("artificers-shard", 2),
         ];
         assert_eq!(list, want);
-        assert!(got.iter().all(|r| r.sure), "{got:?}");
-        println!("сдвиг {:?}", locate(&pic));
+        assert!(got.iter().all(|(_, r)| r.sure), "{got:?}");
         for (dx, dy) in [(3, 2), (-4, -3)] {
-            let moved = Reader::new(vec![])
-                .read(&shifted(&pic, dx, dy))
-                .expect("tab");
-            let moved: Vec<_> = moved.iter().map(|r| (r.id, r.count)).collect();
+            let moved = read(&Reader::new(vec![]), &shifted(&pic, dx, dy)).expect("tab");
+            let moved: Vec<_> = moved.iter().map(|(id, r)| (*id, r.count)).collect();
             assert_eq!(moved, want);
         }
         for i in 0..8 {
             if let Some(other) = local(&format!("other{i}")) {
-                assert_eq!(locate(&other), None, "other{i}");
+                assert_eq!(locate(&other, 0), None, "other{i}");
             }
         }
     }

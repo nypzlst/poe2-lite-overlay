@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::ninja::Rates;
-use crate::stash::Shot;
+use crate::stash::{Counted, Shot};
 use crate::trade::{self, seconds};
 
 /// A restart after a crash continues the session, a longer break ends it.
@@ -426,8 +426,11 @@ impl Income {
 pub struct Session {
     /// The player pressed "start over" at this local time.
     since: u64,
-    /// First count of the currency tab in this session.
-    pub base: Option<Shot>,
+    /// First count of the currency tab, before there were others.
+    #[serde(skip_serializing)]
+    base: Option<Shot>,
+    /// First count of every tab in this session, by the tab's id.
+    pub bases: Vec<(u64, Shot)>,
     #[serde(skip)]
     log: Log,
     #[serde(skip)]
@@ -491,33 +494,60 @@ impl Session {
         self.log.stats(self.since, local_now())
     }
 
-    /// A fresh count of the currency tab: the first one is the baseline.
-    pub fn counted(&mut self, shot: &Shot) {
+    pub fn upgraded(mut self) -> Self {
+        self.bases.extend(self.base.take().map(|b| (1, b)));
+        self
+    }
+
+    /// A fresh count of a tab: the first one is its baseline.
+    pub fn counted(&mut self, tab: u64, shot: &Shot) {
         let start = self.log.start.unwrap_or(0).max(self.since);
-        let old = self.base.as_ref().is_none_or(|b| {
+        let no_log = self.log.start.is_none();
+        self.bases.retain(|(_, b)| {
             let long_ago = shot.time.saturating_sub(b.time) > 12 * 3600;
-            local(b.time) < start || (self.log.start.is_none() && long_ago)
+            local(b.time) >= start && !(no_log && long_ago)
         });
-        if old {
-            self.base = Some(shot.clone());
+        if self.bases.iter().all(|(id, _)| *id != tab) {
+            self.bases.push((tab, shot.clone()));
         }
     }
 
     /// A misread number was corrected before the second count.
-    pub fn corrected(&mut self, shot: &Shot) {
-        if let Some(b) = self.base.as_mut().filter(|b| b.time == shot.time) {
+    pub fn corrected(&mut self, tab: u64, shot: &Shot) {
+        let same = |b: &&mut (u64, Shot)| b.0 == tab && b.1.time == shot.time;
+        if let Some((_, b)) = self.bases.iter_mut().find(same) {
             b.counts.clone_from(&shot.counts);
         }
     }
 
-    pub fn income(&self, shot: Option<&Shot>, rates: &Rates) -> Option<Income> {
-        let (base, shot) = (self.base.as_ref()?, shot?);
-        (shot.time > base.time).then(|| Income::between(base, shot, rates))
+    /// Every tab is compared with itself: one that was counted for the first
+    /// time is not an income.
+    pub fn income(&self, tabs: &[Counted], rates: &Rates) -> Option<Income> {
+        let mut sum: Option<(Shot, Shot)> = None;
+        for t in tabs {
+            let Some((_, base)) = self.bases.iter().find(|(id, _)| *id == t.id) else {
+                continue;
+            };
+            if t.time <= base.time {
+                continue;
+            }
+            let now = t.shot();
+            match &mut sum {
+                None => sum = Some((base.clone(), now)),
+                Some((a, b)) => {
+                    a.add(base);
+                    b.add(&now);
+                    a.time = a.time.min(base.time);
+                    b.time = b.time.max(now.time);
+                }
+            }
+        }
+        sum.map(|(a, b)| Income::between(&a, &b, rates))
     }
 
     pub fn start_over(&mut self) {
         self.since = local_now();
-        self.base = None;
+        self.bases.clear();
     }
 }
 
@@ -545,6 +575,8 @@ pub fn local(unix: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stash::Pile;
+    use crate::tabs::Kind;
 
     fn log(lines: &str) -> Log {
         let mut l = Log::default();
@@ -674,10 +706,18 @@ mod tests {
         assert_eq!((s.runs.len(), s.deaths, s.levels.len()), (1, 0, 0));
     }
 
-    fn shot(time: u64, counts: &[(&str, u32)]) -> Shot {
-        Shot {
+    fn tab(id: u64, time: u64, counts: &[(&str, u32)]) -> Counted {
+        let one = |(id, count): &(&str, u32)| Pile {
+            ids: vec![(*id).into()],
+            count: *count,
+            ..Pile::default()
+        };
+        Counted {
+            id,
+            kind: Kind::Grid,
+            label: None,
             time,
-            counts: counts.iter().map(|(i, n)| ((*i).into(), *n)).collect(),
+            piles: counts.iter().map(one).collect(),
         }
     }
 
@@ -690,22 +730,34 @@ mod tests {
         };
         let mut s = Session::default();
         let now = trade::now();
-        let first = shot(now, &[("chaos", 10), ("aug", 3)]);
-        s.counted(&first);
-        assert_eq!(s.income(Some(&first), &rates), None);
+        let first = tab(1, now, &[("chaos", 10), ("aug", 3)]);
+        s.counted(1, &first.shot());
+        assert_eq!(s.income(&[first], &rates), None);
         // Corrected before the second count: the baseline follows.
-        let first = shot(now, &[("chaos", 14), ("aug", 3)]);
-        s.corrected(&first);
-        let second = shot(now + 1800, &[("chaos", 10), ("divine", 1)]);
-        s.counted(&second);
-        s.corrected(&second);
-        let i = s.income(Some(&second), &rates).unwrap();
+        let first = tab(1, now, &[("chaos", 14), ("aug", 3)]);
+        s.corrected(1, &first.shot());
+        let second = tab(1, now + 1800, &[("chaos", 10), ("divine", 1)]);
+        s.counted(1, &second.shot());
+        s.corrected(1, &second.shot());
+        let i = s.income(std::slice::from_ref(&second), &rates).unwrap();
         assert_eq!(i.exalted, 80.0);
         assert_eq!(i.per_hour(), Some(160.0));
         let parts: Vec<_> = i.parts.iter().map(|p| (&*p.0, p.1)).collect();
         assert_eq!(parts, [("divine", 1), ("chaos", -4), ("aug", -3)]);
-        let soon = shot(now + 60, &[("chaos", 20)]);
-        assert_eq!(s.income(Some(&soon), &rates).unwrap().per_hour(), None);
+        let soon = tab(1, now + 60, &[("chaos", 20)]);
+        assert_eq!(s.income(&[soon], &rates).unwrap().per_hour(), None);
+        // Another tab seen for the first time is no income, later it is; what
+        // was moved between the two cancels out.
+        let other = tab(2, now + 1900, &[("divine", 5)]);
+        s.counted(2, &other.shot());
+        let both = [second, other];
+        assert_eq!(s.income(&both, &rates).unwrap().exalted, 80.0);
+        let moved = [
+            tab(1, now + 3600, &[("chaos", 10)]),
+            tab(2, now + 3700, &[("divine", 6)]),
+        ];
+        let i = s.income(&moved, &rates).unwrap();
+        assert_eq!((i.exalted, i.seconds), (80.0, 3700));
     }
 
     #[test]

@@ -96,6 +96,8 @@ pub struct Db {
     currency: HashMap<String, String>,
     currency_names: HashMap<String, String>,
     icons: HashMap<String, String>,
+    /// Path of a picture and the stacks drawn with it.
+    pictures: Vec<(String, Vec<String>)>,
 }
 
 /// Words that flip the sign of a stat: the site stores only one form.
@@ -138,6 +140,22 @@ impl Db {
                 }
             }
         }
+        let mut places: HashMap<String, usize> = HashMap::new();
+        for g in &stat.result {
+            // They have no number on them, and the level of an uncut gem does
+            // not show: known only not to be taken for something else.
+            let stacks = !matches!(g.id.as_str(), "Waystones" | "UncutGems");
+            for e in &g.entries {
+                let Some(path) = &e.image else { continue };
+                let n = *places.entry(path.clone()).or_insert_with(|| {
+                    db.pictures.push((path.clone(), vec![]));
+                    db.pictures.len() - 1
+                });
+                if stacks {
+                    db.pictures[n].1.push(e.id.clone());
+                }
+            }
+        }
         for e in stat.result.into_iter().flat_map(|g| g.entries) {
             if !e.text.is_empty() && e.id != "sep" {
                 db.currency
@@ -162,6 +180,11 @@ impl Db {
 
     pub fn currency_name(&self, id: &str) -> Option<&str> {
         self.currency_names.get(id).map(String::as_str)
+    }
+
+    /// What to tell apart in the stash.
+    pub fn pictures(&self) -> Vec<(String, Vec<String>)> {
+        self.pictures.clone()
     }
 
     /// Path of the icon on the game's CDN.

@@ -1,0 +1,513 @@
+//! Finds the stacks in any stash tab: ordinary, quad, currency or special.
+//!
+//! The game paints the same navy square behind every item and puts it into
+//! cells of one size, so a cell can be found without knowing the tab. What
+//! lies in it is told by its picture, how much of it by the number.
+
+use serde::{Deserialize, Serialize};
+
+use crate::pictures::Book;
+use crate::vision::{BASE, Glyph, Picture, Reader, SLOTS, locate};
+
+/// Sizes below were measured in a window of this height and scale with it.
+const REF: f32 = 1440.0;
+/// The bright line between the tab names and the open tab.
+const LINE: f32 = 165.5;
+/// First grid line of an ordinary tab, its pitch and number of cells.
+const GRID: (f32, f32) = (22.5, 168.5);
+const PITCH: f32 = 70.0;
+const CELLS: usize = 12;
+/// An item's square inside its cell.
+const SIDE: f32 = 68.0;
+/// Right edge and bottom of everything a tab may contain.
+const PANEL: (f32, f32) = (866.0, 1150.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Currency,
+    Grid,
+    Special,
+}
+
+/// The name of a tab as the game draws it. Letters need not be read: it is
+/// enough to tell one name from another and to show it to the player.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Label {
+    pub w: usize,
+    /// `rrggbb` for every pixel.
+    pub px: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stack {
+    /// Usually one trade id, more if the picture does not tell them apart.
+    pub ids: Vec<String>,
+    pub count: u32,
+    pub sure: bool,
+    /// How many cells were added up.
+    pub cells: u32,
+    /// Digits, if it was a single cell.
+    pub glyphs: Vec<Glyph>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub kind: Kind,
+    pub label: Option<Label>,
+    pub stacks: Vec<Stack>,
+    /// Stacks whose picture is not in the book.
+    pub strangers: usize,
+}
+
+struct Cell {
+    cx: f32,
+    cy: f32,
+    side: f32,
+}
+
+fn light(c: [u8; 3]) -> i32 {
+    c.iter().map(|v| i32::from(*v)).sum()
+}
+
+fn navy([r, g, b]: [u8; 3]) -> bool {
+    let rg = r.max(g);
+    (18..=60).contains(&b) && rg <= 22 && b >= rg + 8
+}
+
+impl Label {
+    fn cut(p: &Picture, x0: i32, x1: i32, y0: i32, y1: i32) -> Self {
+        let all = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y)));
+        Self {
+            w: (x1 - x0) as usize,
+            px: all
+                .map(|(x, y)| {
+                    let [r, g, b] = p.at(x, y);
+                    format!("{r:02x}{g:02x}{b:02x}")
+                })
+                .collect(),
+        }
+    }
+
+    /// Colours row by row; empty if the text is damaged.
+    pub fn colors(&self) -> Vec<[u8; 3]> {
+        let b = self.px.as_bytes();
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        let one = |c: &[u8]| Some(hex(c[0])? << 4 | hex(c[1])?);
+        let all: Option<Vec<_>> = b
+            .chunks_exact(6)
+            .map(|c| Some([one(&c[..2])?, one(&c[2..4])?, one(&c[4..])?]))
+            .collect();
+        all.filter(|v| self.w > 0 && v.len().is_multiple_of(self.w))
+            .unwrap_or_default()
+    }
+
+    /// Letters against their background: how much every pixel stands out.
+    fn ink(&self) -> Vec<Vec<f32>> {
+        let all: Vec<i32> = self.colors().into_iter().map(light).collect();
+        if all.is_empty() {
+            return vec![];
+        }
+        all.chunks_exact(self.w)
+            .map(|row| {
+                let mut s = row.to_vec();
+                s.sort_unstable();
+                let back = s[s.len() / 2];
+                row.iter().map(|v| (v - back).max(0) as f32).collect()
+            })
+            .collect()
+    }
+
+    /// The same name, give or take a pixel.
+    pub fn same(&self, o: &Self) -> bool {
+        let (a, b) = (self.ink(), o.ink());
+        if a.is_empty() || a.len() != b.len() || self.w.abs_diff(o.w) > 3 {
+            return false;
+        }
+        let at = |v: &[Vec<f32>], x: i32, y: i32| {
+            let row = usize::try_from(y).ok().and_then(|y| v.get(y));
+            row.and_then(|r| r.get(usize::try_from(x).ok()?))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let (w, h) = (self.w.max(o.w) as i32, a.len() as i32);
+        let near = |dx: i32, dy: i32| {
+            let (mut ab, mut aa, mut bb) = (0.0, 1.0, 1.0);
+            for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let (p, q) = (at(&a, x, y), at(&b, x + dx, y + dy));
+                ab += p * q;
+                aa += p * p;
+                bb += q * q;
+            }
+            ab / (aa * bb).sqrt()
+        };
+        (-3..=3).any(|dx| (-1..=1).any(|dy| near(dx, dy) > 0.9))
+    }
+}
+
+/// Tabs inside an open folder hang lower, under a second row of names.
+const FOLDER: f32 = 47.0;
+
+/// Where the line under the tab names is, the lower row of names first.
+fn lines(p: &Picture, k: f32) -> Vec<i32> {
+    let row = |y: i32| {
+        let xs = (30..845).step_by(9).map(|x| (x as f32 * k) as i32);
+        let v: Vec<i32> = xs.map(|x| light(p.at(x, y))).collect();
+        let mean = v.iter().sum::<i32>() / v.len() as i32;
+        let off = v.iter().filter(|c| (**c - mean).abs() > mean / 5).count();
+        (mean, off * 12 < v.len())
+    };
+    let near = |at: f32| {
+        let y = (at * k) as i32;
+        (y - 3..=y + 3).find(|&y| {
+            let (mean, even) = row(y);
+            even && mean >= 45 && row(y + (4.0 * k).round() as i32).0 * 2 < mean
+        })
+    };
+    [LINE + FOLDER, LINE].into_iter().filter_map(near).collect()
+}
+
+/// The open tab is the one that is not darker than the line right above it.
+fn label(p: &Picture, k: f32, line: i32) -> Option<Label> {
+    let at = |v: f32| (v * k).round() as i32;
+    let bright = light(p.at(at(400.0), line));
+    let y = line - at(2.5).max(1);
+    let (mut best, mut start) = ((0, 0), None);
+    for x in 0..=at(PANEL.0) {
+        let on = x < at(PANEL.0) && light(p.at(x, y)) * 10 >= bright * 7;
+        match (on, start) {
+            (true, None) => start = Some(x),
+            (false, Some(s)) => {
+                if x - s > best.1 - best.0 {
+                    best = (s, x);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let (x0, x1) = best;
+    (at(30.0)..at(500.0)).contains(&(x1 - x0)).then(|| {
+        let edge = at(5.0);
+        Label::cut(p, x0 + edge, x1 - edge, line - at(26.0), line - at(4.0))
+    })
+}
+
+/// Share of cell borders that can be seen where a grid moved up and left by
+/// `shift` would have them.
+fn borders(p: &Picture, k: f32, down: i32, shift: f32) -> f32 {
+    let off = ((5.0 * k).round() as i32).max(3);
+    let (mut seen, mut all) = (0, 0);
+    for i in 0..CELLS - 1 {
+        let line = PITCH * (i as f32 + 1.0) - shift;
+        for j in 0..CELLS * 2 {
+            let mean = |d: i32| {
+                let along = |t: i32| {
+                    let a = (PITCH * (j as f32 / 2.0) + 6.0 + 4.0 * t as f32) * k;
+                    let up = ((GRID.0 + line) * k).round() as i32 + d;
+                    let left = ((GRID.1 + line) * k).round() as i32 + d + down;
+                    let (x, y) = ((GRID.0 * k + a) as i32, (GRID.1 * k + a) as i32 + down);
+                    (light(p.at(up, y)), light(p.at(x, left)))
+                };
+                (0..6)
+                    .map(along)
+                    .fold((0, 0), |s, v| (s.0 + v.0, s.1 + v.1))
+            };
+            let (a, b) = (mean(-off), mean(off));
+            let mid: Vec<_> = (-1..=1).map(mean).collect();
+            let top = |f: fn(&(i32, i32)) -> i32| mid.iter().map(f).max().unwrap_or(0);
+            for (line, sides) in [
+                (top(|v| v.0), (a.0 + b.0) / 2),
+                (top(|v| v.1), (a.1 + b.1) / 2),
+            ] {
+                all += 1;
+                // Six points were added up.
+                seen += u32::from(line > sides + 6 * 12);
+            }
+        }
+    }
+    seen as f32 / all as f32
+}
+
+/// Cells in a row of a plain grid, if there is one. Items cover its lines,
+/// and any texture has some, so the right places must win against wrong ones.
+fn grid(p: &Picture, k: f32, down: i32) -> Option<usize> {
+    let seen = |part: f32| borders(p, k, down, PITCH * part);
+    let chance = seen(0.25).max(seen(0.75));
+    if seen(0.0) < chance + 0.2 {
+        return None;
+    }
+    let quad = seen(0.5) > chance + 0.2;
+    Some(if quad { CELLS * 2 } else { CELLS })
+}
+
+fn grid_cells(p: &Picture, k: f32, down: i32, n: usize) -> Vec<Cell> {
+    let pitch = PITCH * CELLS as f32 / n as f32 * k;
+    let side = pitch - (PITCH - SIDE) * k;
+    (0..n * n)
+        .map(|i| Cell {
+            cx: GRID.0 * k + ((i % n) as f32 + 0.5) * pitch,
+            cy: GRID.1 * k + ((i / n) as f32 + 0.5) * pitch + down as f32,
+            side,
+        })
+        .filter(|c| {
+            let (x0, y0) = ((c.cx - side / 2.0) as i32, (c.cy - side / 2.0) as i32);
+            let s = side as i32;
+            let all = (0..s * s).filter(|i| navy(p.at(x0 + i % s, y0 + i / s)));
+            all.count() as i32 * 25 > s * s
+        })
+        .collect()
+}
+
+/// Navy squares anywhere in the panel: navy in all four corners and none
+/// right outside.
+fn loose_cells(p: &Picture, k: f32, line: i32) -> Vec<Cell> {
+    let (w, h) = ((PANEL.0 * k) as usize, (PANEL.1 * k) as usize + 1);
+    let mut sum = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0;
+        for x in 0..w {
+            row += u32::from(navy(p.at(x as i32, y as i32)));
+            sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let count = |x: i32, y: i32, cw: i32, ch: i32| {
+        let c = |v: i32, max: usize| v.clamp(0, max as i32) as usize;
+        let (x0, y0, x1, y1) = (c(x, w), c(y, h), c(x + cw, w), c(y + ch, h));
+        let at = |x: usize, y: usize| sum[y * (w + 1) + x];
+        (at(x1, y1) + at(x0, y0) - at(x1, y0) - at(x0, y1)) as f32
+    };
+    let side = (SIDE * k).round() as i32;
+    let c = (side as f32 * 0.15).round() as i32;
+    let mut all: Vec<(f32, i32, i32)> = vec![];
+    for y in line + 2..h as i32 - side {
+        for x in 2..w as i32 - side {
+            let far = side - c;
+            let corners = [(0, 0), (far, 0), (0, far), (far, far)].map(|(dx, dy)| {
+                let n = count(x + dx, y + dy, c, c);
+                n / (c * c) as f32
+            });
+            if corners.iter().any(|v| *v < 0.3) {
+                continue;
+            }
+            let around =
+                count(x - 2, y - 2, side + 4, side + 4) - count(x - 1, y - 1, side + 2, side + 2);
+            let score = corners.iter().sum::<f32>() / 4.0 - around / (4 * side) as f32;
+            if score > 0.3 {
+                all.push((score, x, y));
+            }
+        }
+    }
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out: Vec<(i32, i32)> = vec![];
+    for (_, x, y) in all {
+        let clear = |o: &(i32, i32)| (o.0 - x).abs().max((o.1 - y).abs()) * 10 > side * 8;
+        if out.iter().all(clear) {
+            out.push((x, y));
+        }
+    }
+    out.sort_by_key(|(x, y)| (*y, *x));
+    out.into_iter()
+        .map(|(x, y)| Cell {
+            cx: x as f32 + side as f32 / 2.0,
+            cy: y as f32 + side as f32 / 2.0,
+            side: side as f32,
+        })
+        .collect()
+}
+
+/// Strokes of the mark in the lower right corner: II for greater, III for
+/// perfect, white with a dark rim like the number.
+fn strokes(p: &Picture, c: &Cell) -> usize {
+    let s = c.side;
+    let (x0, y0) = ((c.cx + s * 0.05) as i32, (c.cy + s * 0.05) as i32);
+    let (w, h) = ((s * 0.5) as i32, (s * 0.48) as i32);
+    let ink = |x: i32, y: i32| p.at(x0 + x, y0 + y).iter().all(|v| *v >= 170);
+    let dark = |x: i32, y: i32| p.at(x0 + x, y0 + y).iter().all(|v| *v < 90);
+    // A stroke is a column of ink of the right height with dark on both sides.
+    let tall = |x: i32| {
+        let (mut best, mut run, mut top) = (0, 0, 0);
+        for y in 0..h {
+            run = if ink(x, y) { run + 1 } else { 0 };
+            if run > best {
+                (best, top) = (run, y + 1 - run);
+            }
+        }
+        (best, top)
+    };
+    let mut bars: Vec<(i32, i32, i32)> = vec![];
+    let mut x = 0;
+    while x < w {
+        let (len, top) = tall(x);
+        if (len as f32) < s * 0.1 || (len as f32) > s * 0.3 {
+            x += 1;
+            continue;
+        }
+        let from = x;
+        while x < w && tall(x).0 as f32 >= s * 0.1 {
+            x += 1;
+        }
+        let mid = top + len / 2;
+        let reach = (s * 0.05).ceil() as i32;
+        let rim = |d: i32| (1..=reach).any(|i| dark(if d < 0 { from - i } else { x - 1 + i }, mid));
+        if (x - from) as f32 <= (s * 0.08).max(3.0) && rim(-1) && rim(1) {
+            bars.push((from, top, len));
+        }
+    }
+    let mut best = 0;
+    for (i, a) in bars.iter().enumerate() {
+        let mut run = 1;
+        for pair in bars[i..].windows(2) {
+            let same = (pair[1].1 - a.1).abs() <= 2 && (pair[1].2 - a.2).abs() <= 3;
+            if !same || (pair[1].0 - pair[0].0) as f32 > s * 0.17 {
+                break;
+            }
+            run += 1;
+        }
+        best = best.max(run);
+    }
+    if best > 3 { 0 } else { best }
+}
+
+/// Greater and perfect orbs share the picture of the plain one.
+fn by_mark(ids: Vec<String>, marks: usize) -> Vec<String> {
+    let rank = |id: &str| match id {
+        _ if id.starts_with("greater-") => 2,
+        _ if id.starts_with("perfect-") => 3,
+        _ => 0,
+    };
+    if ids.len() < 2 || ids.iter().all(|i| rank(i) == rank(&ids[0])) {
+        return ids;
+    }
+    let marks = if marks < 2 { 0 } else { marks };
+    let fit: Vec<String> = ids.iter().filter(|i| rank(i) == marks).cloned().collect();
+    if fit.is_empty() { ids } else { fit }
+}
+
+fn put(all: &mut Vec<Stack>, new: Stack) {
+    match all.iter_mut().find(|s| s.ids == new.ids) {
+        Some(s) => {
+            s.count += new.count;
+            s.sure &= new.sure;
+            s.cells += 1;
+            s.glyphs.clear();
+        }
+        None => all.push(new),
+    }
+}
+
+/// `None` if the picture does not show an open stash tab. Without the book
+/// only the fixed slots of the currency tab can be read.
+pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> {
+    if p.width == 0 || p.height == 0 {
+        return None;
+    }
+    let (k, small) = (p.height as f32 / REF, p.height as f32 / BASE);
+    let usual = (LINE * k) as i32;
+    let mut tries = lines(p, k);
+    let framed = !tries.is_empty();
+    if !tries.iter().any(|l| (l - usual).abs() <= 2) {
+        tries.push(usual);
+    }
+    let mut found = None;
+    if std::env::var_os("TABS").is_some() {
+        eprintln!("линии {tries:?}, обычная {usual}");
+        for l in &tries {
+            let d = l - usual;
+            eprintln!("  {l}: сетка {:.2} {:.2} {:.2} {:.2}, валюта {:?}", borders(p, k, d, 0.0), borders(p, k, d, PITCH*0.25), borders(p, k, d, PITCH*0.5), borders(p, k, d, PITCH*0.75), locate(p, (d as f32 / small).round() as i32));
+        }
+    }
+    for &line in &tries {
+        let down = if (line - usual).abs() <= 2 {
+            0
+        } else {
+            line - usual
+        };
+        if let Some(at) = locate(p, (down as f32 / small).round() as i32) {
+            found = Some((Kind::Currency, line, fixed_slots(p, reader, small, at)));
+            break;
+        }
+        if let Some(n) = grid(p, k, down) {
+            found = Some((Kind::Grid, line, (vec![], grid_cells(p, k, down, n))));
+            break;
+        }
+    }
+    let (kind, line, (mut stacks, mut cells)) = match found {
+        Some(f) => f,
+        None if framed => (Kind::Special, tries[0], (vec![], vec![])),
+        None => return None,
+    };
+    if kind != Kind::Grid && book.is_some() {
+        let taken = std::mem::take(&mut cells);
+        let free = |c: &Cell| {
+            let hit = |t: &Cell| (t.cx - c.cx).abs().max((t.cy - c.cy).abs()) < c.side / 2.0;
+            !taken.iter().any(hit)
+        };
+        cells = loose_cells(p, k, line).into_iter().filter(free).collect();
+    }
+    let mut strangers = 0;
+    for c in cells.iter().filter(|_| book.is_some()) {
+        let full = c.side / (SIDE * k);
+        // A quad tab has smaller digits, by how much is not known.
+        let sizes: &[f32] = if full > 0.9 { &[1.0] } else { &[0.5, 0.6, 0.7] };
+        let number = sizes
+            .iter()
+            .filter_map(|f| {
+                let d = 24.0 * small * (f - full);
+                reader.number(p, c.cx + d, c.cy + d, small * f)
+            })
+            .max_by_key(|n| (n.sure, n.glyphs.len()));
+        let known = book.and_then(|b| b.find(p, c.cx, c.cy, c.side));
+        match (known, number) {
+            // No number and no picture: an item, not a stack.
+            (None, None) => {}
+            (None, Some(n)) => strangers += usize::from(n.sure),
+            (Some(m), _) if m.ids.is_empty() => {}
+            (Some(m), n) => {
+                let sure = n.as_ref().is_some_and(|n| n.sure);
+                put(
+                    &mut stacks,
+                    Stack {
+                        ids: by_mark(m.ids, strokes(p, c)),
+                        count: n.as_ref().map_or(1, |n| n.count),
+                        sure,
+                        cells: 1,
+                        glyphs: n.map(|n| n.glyphs).unwrap_or_default(),
+                    },
+                );
+            }
+        }
+    }
+    if kind == Kind::Special && stacks.is_empty() && strangers == 0 && book.is_some() {
+        return None;
+    }
+    Some(Found {
+        kind,
+        label: framed.then(|| label(p, k, line)).flatten(),
+        stacks,
+        strangers,
+    })
+}
+
+/// The slots every currency tab has: their content is known by the place.
+fn fixed_slots(p: &Picture, r: &Reader, k: f32, (dx, dy): (i32, i32)) -> (Vec<Stack>, Vec<Cell>) {
+    let mut stacks = vec![];
+    let mut cells = vec![];
+    for (x, y, id) in SLOTS {
+        let (cx, cy) = ((x + dx) as f32 * k, (y + dy) as f32 * k);
+        if let Some(n) = r.number(p, cx, cy, k) {
+            put(
+                &mut stacks,
+                Stack {
+                    ids: vec![id.to_owned()],
+                    count: n.count,
+                    sure: n.sure,
+                    cells: 1,
+                    glyphs: n.glyphs,
+                },
+            );
+        }
+        let side = SIDE * k * BASE / REF;
+        cells.push(Cell { cx, cy, side });
+    }
+    (stacks, cells)
+}

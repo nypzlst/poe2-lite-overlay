@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+// The system library has a constant with the same name.
+use std::result::Result::Ok;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -89,20 +92,25 @@ impl Icons {
     }
 }
 
+/// Started on first use: many sessions never show an icon.
+fn gdi() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut token = 0;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 1,
+        };
+        unsafe { GdiplusStartup(&mut token, &input, null_mut()) == 0 }
+    })
+}
+
 fn worker(inbox: &Receiver<Job>, done: &dyn Fn(Loaded)) {
     let mut http = None;
-    let mut token = 0;
-    let input = GdiplusStartupInput {
-        GdiplusVersion: 1,
-        DebugEventCallback: 0,
-        SuppressBackgroundThread: 0,
-        SuppressExternalCodecs: 1,
-    };
-    let mut started = false;
     for j in inbox {
-        // Started on first use: many sessions never show an icon.
-        started = started || unsafe { GdiplusStartup(&mut token, &input, null_mut()) } == 0;
-        let image = started.then(|| load(&mut http, &j)).flatten();
+        let image = gdi().then(|| load(&mut http, &j)).flatten();
         done(Loaded {
             id: j.id,
             px: j.px,
@@ -112,9 +120,9 @@ fn worker(inbox: &Receiver<Job>, done: &dyn Fn(Loaded)) {
 }
 
 fn load(http: &mut Option<Client>, j: &Job) -> Option<ColorImage> {
-    // Both strings come from the network: neither may leave its place.
+    // Comes from the network: must not leave its place.
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    if j.id.is_empty() || !j.id.chars().all(plain) || !j.path.starts_with("/gen/image/") {
+    if j.id.is_empty() || !j.id.chars().all(plain) {
         return None;
     }
     let dir = store::dir().join("icons");
@@ -125,19 +133,50 @@ fn load(http: &mut Option<Client>, j: &Job) -> Option<ColorImage> {
     if http.is_none() {
         *http = Client::new().ok();
     }
-    let r = http.as_ref()?.get(HOST, &j.path).ok()?;
-    if r.status != 200 || r.body.len() > MAX_BYTES || !r.body.starts_with(b"\x89PNG") {
-        return None;
-    }
+    let body = png(http.as_ref()?, &j.path).ok()??;
     fs::create_dir_all(&dir).ok()?;
     let tmp = file.with_extension("tmp");
-    fs::write(&tmp, &r.body).ok()?;
+    fs::write(&tmp, &body).ok()?;
     fs::rename(&tmp, &file).ok()?;
     decode(&file, j.px)
 }
 
-/// Reads a PNG with the decoder Windows already has.
+/// `Ok(None)` if the site has something else there, `Err` if it is out of
+/// reach and asking again later makes sense.
+fn png(http: &Client, path: &str) -> Result<Option<Vec<u8>>, String> {
+    if !path.starts_with("/gen/image/") {
+        return Ok(None);
+    }
+    let r = http.get(HOST, path)?;
+    match r.status {
+        200 => {
+            let ok = r.body.len() <= MAX_BYTES && r.body.starts_with(b"\x89PNG");
+            Ok(ok.then_some(r.body))
+        }
+        404 => Ok(None),
+        s => Err(format!("сайт с картинками ответил {s}")),
+    }
+}
+
+/// A picture in its own size: `(width, height, 0xAARRGGBB premultiplied)`.
+pub fn fetch(http: &Client, path: &str) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
+    let Some(body) = png(http, path)? else {
+        return Ok(None);
+    };
+    let tmp = store::dir().join("picture.tmp");
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    let got = gdi().then(|| open(&tmp)).flatten();
+    let _ = fs::remove_file(&tmp);
+    Ok(got)
+}
+
 fn decode(file: &Path, px: usize) -> Option<ColorImage> {
+    let (w, h, all) = open(file)?;
+    Some(shrink(w, h, &all, px))
+}
+
+/// Reads a PNG with the decoder Windows already has.
+fn open(file: &Path) -> Option<(usize, usize, Vec<u32>)> {
     let name: Vec<u16> = file.to_str()?.encode_utf16().chain([0]).collect();
     unsafe {
         let mut bmp = null_mut();
@@ -146,8 +185,7 @@ fn decode(file: &Path, px: usize) -> Option<ColorImage> {
         }
         let image = pixels(bmp);
         GdipDisposeImage(bmp.cast());
-        let (w, h, all) = image?;
-        Some(shrink(w, h, &all, px))
+        image
     }
 }
 

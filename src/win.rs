@@ -765,7 +765,7 @@ impl Host {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let shot = grab(x, y, w, h);
-        self.app.tab_picture(&vision::Picture {
+        self.app.tab_picture(vision::Picture {
             width: w as usize,
             height: h as usize,
             pixels: shot,

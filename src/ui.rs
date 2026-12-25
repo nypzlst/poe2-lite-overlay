@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{
-    Align, Color32, CornerRadius, DragValue, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, vec2,
+    Align, Color32, ColorImage, CornerRadius, DragValue, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle,
+    TextureHandle, TextureOptions, Ui, vec2,
 };
 
 use crate::app::{Action, App, Look, Tab, Update};
@@ -18,8 +19,9 @@ use crate::maps::{self, Danger};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
 use crate::session::{Income, Stats, local};
-use crate::stash::Price;
+use crate::stash::{Counted, Pile, Price};
 use crate::statdb::{Db, Kind};
+use crate::tabs;
 use crate::trade::{self, now};
 use crate::update;
 
@@ -755,7 +757,7 @@ fn stash(ui: &mut Ui, app: &mut App) {
         .max_height(ui.available_height())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            changed |= counted_tab(ui, app);
+            changed |= counted_tabs(ui, app);
             ui.add_space(6.0);
             changed |= kept_items(ui, app);
             ui.add_space(6.0);
@@ -816,32 +818,115 @@ fn section(ui: &mut Ui, title: &str, sum: Option<String>) {
     });
 }
 
-fn counted_tab(ui: &mut Ui, app: &mut App) -> bool {
-    let sum = app
-        .stash
-        .shot
-        .as_ref()
-        .map(|_| money(app.stash.shot_total(&app.rates), &app.rates));
-    section(ui, "Валютная вкладка", sum);
-    let hint = app.cfg.snapshot.label();
-    let Some(mut shot) = app.stash.shot.take() else {
-        ui.label(small(format!(
-            "Открой валютную вкладку в игре и нажми {hint}"
-        )));
-        return false;
+/// The name of a tab, cut out of the screenshot.
+fn tab_name(ui: &mut Ui, t: &Counted) {
+    let plain = |ui: &mut Ui| {
+        ui.label(strong(
+            match t.kind {
+                tabs::Kind::Currency => "Валютная вкладка",
+                _ => "Вкладка",
+            },
+            13.0,
+        ));
     };
-    ui.label(small(format!(
-        "Посчитана: {}. Обновить: {hint}. Ошибку в числе можно исправить.",
-        ago(shot.time)
-    )));
+    let Some(l) = &t.label else {
+        return plain(ui);
+    };
+    let key = egui::Id::new(("tab name", t.id, t.time));
+    let known = ui.data(|d| d.get_temp::<TextureHandle>(key));
+    let texture = known.or_else(|| {
+        let px: Vec<Color32> = l
+            .colors()
+            .into_iter()
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+            .collect();
+        if px.is_empty() {
+            return None;
+        }
+        let image = ColorImage::new([l.w, px.len() / l.w], px);
+        let new = ui
+            .ctx()
+            .load_texture("tab name", image, TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(key, new.clone()));
+        Some(new)
+    });
+    let Some(x) = texture else {
+        return plain(ui);
+    };
+    let size = x.size_vec2() * (20.0 / x.size_vec2().y);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let all = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(x.id(), rect, all, Color32::WHITE);
+}
+
+fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
+    let some = !app.stash.tabs.is_empty();
+    let sum = some.then(|| money(app.stash.tabs_total(&app.rates), &app.rates));
+    section(ui, "Валюта по вкладкам", sum);
+    let hint = app.cfg.snapshot.label();
+    ui.label(small(if some {
+        format!("Открой вкладку в игре и нажми {hint}: она добавится или обновится.")
+    } else {
+        format!("Открой любую вкладку тайника и нажми {hint}. Так по очереди все вкладки.")
+    }));
+    if let Some((n, of)) = app.book_busy {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(small(format!(
+                "Загружаю картинки валюты, это один раз: {n} из {of}"
+            )));
+        });
+    }
+    let mut changed = false;
+    let mut forget = None;
+    let mut tabs = std::mem::take(&mut app.stash.tabs);
+    for t in &mut tabs {
+        let open = app.open == Some(t.id);
+        let full = row(ui, 26.0, rtl(), |ui| {
+            let x = ui.add(egui::Button::new("×").frame(false));
+            if x.on_hover_text("Убрать вкладку из подсчёта").clicked() {
+                forget = Some(t.id);
+            }
+            ui.label(strong(money(t.total(&app.rates), &app.rates), 13.0));
+            ui.with_layout(ltr(), |ui| {
+                let rest = ui.available_rect_before_wrap();
+                let r = ui.interact(rest, ui.id().with(("tab", t.id)), Sense::click());
+                let color = if r.hovered() { TEXT } else { DIM };
+                let arrow = if open { "⏷" } else { "⏵" };
+                ui.label(RichText::new(arrow).size(12.0).color(color));
+                tab_name(ui, t);
+                ui.add(Label::new(small(ago(t.time))).truncate());
+                r.on_hover_cursor(egui::CursorIcon::PointingHand)
+            })
+            .inner
+        });
+        if full.clicked() {
+            app.open = (!open).then_some(t.id);
+        }
+        if open {
+            changed |= piles(ui, app, t);
+            ui.add_space(4.0);
+        }
+    }
+    app.stash.tabs = tabs;
+    if let Some(id) = forget {
+        app.forget_tab(id);
+    }
+    changed
+}
+
+fn piles(ui: &mut Ui, app: &mut App, t: &mut Counted) -> bool {
+    if t.piles.is_empty() {
+        ui.label(small("Валюты нет. Вещи программа здесь не считает."));
+        return false;
+    }
     let mut changed = false;
     let mut fixed = None;
-    let doubtful: Vec<bool> = shot.counts.iter().map(|(id, _)| app.doubtful(id)).collect();
-    let mut order: Vec<usize> = (0..shot.counts.len()).collect();
-    let worth = |c: &(String, u32)| app.rates.exalted(&c.0).unwrap_or(0.0) * f64::from(c.1);
-    order.sort_by(|a, b| worth(&shot.counts[*b]).total_cmp(&worth(&shot.counts[*a])));
+    let mut order: Vec<usize> = (0..t.piles.len()).collect();
+    let worth = |p: &Pile| app.rates.exalted(p.id()).unwrap_or(0.0) * f64::from(p.count);
+    order.sort_by(|a, b| worth(&t.piles[*b]).total_cmp(&worth(&t.piles[*a])));
     // Sorting while a number is being typed would move the row away.
-    let id = ui.id().with("order");
+    let id = ui.id().with(("order", t.id));
     let editing = ui.ctx().memory(|m| m.focused().is_some()) || ui.input(|i| i.pointer.any_down());
     if editing
         && let Some(o) = ui
@@ -852,38 +937,58 @@ fn counted_tab(ui: &mut Ui, app: &mut App) -> bool {
     }
     ui.data_mut(|d| d.insert_temp(id, order.clone()));
     for i in order {
-        let (cur, n) = &mut shot.counts[i];
+        let p = &mut t.piles[i];
         ui.horizontal(|ui| {
-            let w = number(n).speed(0.1).range(0..=99_999);
+            let w = number(&mut p.count).speed(0.1).range(0..=9_999_999);
             let r = ui.add_sized(vec2(56.0, 22.0), w);
             changed |= r.changed();
             // Learn only from a finished edit, not from every keystroke.
             if r.lost_focus() || r.drag_stopped() {
-                fixed = Some((cur.clone(), *n));
+                fixed = Some((i, p.count));
             }
-            if doubtful[i] {
+            if p.check {
                 ui.label(RichText::new("проверь").size(12.0).color(BAD));
             }
-            let name = app
-                .db
-                .as_deref()
-                .and_then(|d| d.currency_name(cur))
-                .unwrap_or(cur);
+            let name = |id: &str| {
+                let n = app.db.as_deref().and_then(|d| d.currency_name(id));
+                n.unwrap_or(id).to_owned()
+            };
             ui.with_layout(rtl(), |ui| {
-                let t = app.rates.exalted(cur).map_or("нет цены".into(), |r| {
-                    money(r * f64::from(*n), &app.rates)
-                });
-                ui.label(small(t));
+                let price = app.rates.exalted(p.id());
+                ui.label(small(price.map_or("нет цены".into(), |r| {
+                    money(r * f64::from(p.count), &app.rates)
+                })));
                 ui.with_layout(ltr(), |ui| {
-                    icon(ui, app.art(), cur, 20.0);
-                    ui.add(Label::new(RichText::new(name).size(13.0)).truncate());
+                    icon(ui, app.art(), p.id(), 20.0);
+                    let text = RichText::new(name(p.id())).size(13.0);
+                    if p.ids.len() < 2 {
+                        ui.add(Label::new(text).truncate());
+                        return;
+                    }
+                    let mut pick = 0;
+                    let b = ui.menu_button(text.color(GOLD), |ui| {
+                        ui.label(small("Выглядят одинаково. Что здесь лежит?"));
+                        for (n, id) in p.ids.iter().enumerate() {
+                            if ui.button(name(id)).clicked() {
+                                pick = n;
+                                ui.close();
+                            }
+                        }
+                    });
+                    b.response.on_hover_text(
+                        "На картинке не отличить. Взята самая дешёвая, нажми, чтобы выбрать.",
+                    );
+                    if pick > 0 {
+                        p.ids[..=pick].rotate_right(1);
+                        changed = true;
+                    }
                 });
             });
         });
     }
-    app.stash.shot = Some(shot);
-    if let Some((id, n)) = fixed {
-        app.corrected(&id, n);
+    if let Some((i, n)) = fixed {
+        t.piles[i].check = false;
+        app.corrected(t.id, i, n);
     }
     changed
 }
@@ -1579,14 +1684,15 @@ fn session(ui: &mut Ui, app: &mut App) {
 
 fn income(ui: &mut Ui, app: &App) {
     let key = app.cfg.snapshot.label();
-    let Some(i) = app.session.income(app.stash.shot.as_ref(), &app.rates) else {
+    let Some(i) = app.session.income(&app.stash.tabs, &app.rates) else {
         section(ui, "Доход", None);
-        ui.label(small(match &app.session.base {
-            Some(b) => format!(
-                "Первый подсчёт в {}. Нажми {key} на валютной вкладке ещё раз, когда поиграешь.",
-                clock(local(b.time))
+        let first = app.session.bases.iter().map(|(_, b)| b.time).min();
+        ui.label(small(match first {
+            Some(t) => format!(
+                "Первый подсчёт в {}. Нажми {key} на той же вкладке ещё раз, когда поиграешь.",
+                clock(local(t))
             ),
-            None => format!("Нажми {key} на валютной вкладке сейчас и ещё раз, когда поиграешь."),
+            None => format!("Нажми {key} на вкладке с валютой сейчас и ещё раз, когда поиграешь."),
         }));
         return;
     };
@@ -1599,7 +1705,7 @@ fn income(ui: &mut Ui, app: &App) {
         }
     });
     ui.label(small(format!(
-        "По валютной вкладке за {}. Обновить: {key}.",
+        "По вкладкам, посчитанным дважды, за {}. Обновить: {key}.",
         span(i.seconds)
     )));
     changes(ui, app, &i);

@@ -17,14 +17,16 @@ use crate::killers::{AREA, Diary, Stone};
 use crate::maps::Danger;
 use crate::names::Names;
 use crate::ninja::Rates;
+use crate::pictures::{self, Book};
 use crate::query::Search;
 use crate::session::{Session, local_now};
-use crate::stash::{Kept, Price, Shot, Stash};
+use crate::stash::{Counted, Kept, Pile, Price, Stash};
 use crate::statdb::Db;
 use crate::store;
+use crate::tabs::{self, Kind};
 use crate::trade::{self, Error, Found, Trade};
 use crate::update;
-use crate::vision::{Picture, Reader, Reading};
+use crate::vision::{Number, Picture, Reader};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -70,6 +72,9 @@ enum Reply {
     Lots(Result<Found, Error>),
     Rates(Result<Rates, String>),
     Icon(Loaded),
+    /// How many pictures of currency have arrived, out of how many.
+    Pictures(usize, usize),
+    Book(Result<Book, String>),
     Names(Result<Names, String>),
     Updated(Result<Option<String>, String>),
 }
@@ -145,8 +150,16 @@ pub struct App {
     pub actions: Vec<Action>,
     pub today: fn() -> String,
     reader: Reader,
-    /// Digits of the last screenshot, for learning from corrections.
-    readings: Vec<Reading>,
+    /// The tab whose currency is listed.
+    pub open: Option<u64>,
+    /// Digits of the last screenshot, for learning from corrections: the tab
+    /// and one entry per pile, if it lies in a single cell.
+    readings: (u64, Vec<Option<Number>>),
+    book: Option<Book>,
+    /// Loading: done, out of.
+    pub book_busy: Option<(usize, usize)>,
+    /// A screenshot that waits for the pictures, and its time.
+    waiting_shot: Option<(Picture, u64)>,
     waiting_text: Option<(String, bool)>,
     next_id: u64,
     jobs: Sender<Job>,
@@ -174,6 +187,7 @@ impl App {
         let cfg: Config = store::load("config.json").unwrap_or_default();
         let rates: Rates = store::load("rates.json").unwrap_or_default();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
+        let session: Session = store::load("session.json").unwrap_or_default();
         let _ = jobs.send(Job::Dictionaries);
         Self {
             cfg,
@@ -186,8 +200,8 @@ impl App {
             rates_error: None,
             check: None,
             note: None,
-            stash,
-            session: store::load("session.json").unwrap_or_default(),
+            stash: stash.upgraded(),
+            session: session.upgraded(),
             diary: store::load("maps.json").unwrap_or_default(),
             guide: Shelf::load(),
             changes: None,
@@ -204,7 +218,11 @@ impl App {
             actions: vec![],
             today,
             reader: Reader::new(store::load("digits.json").unwrap_or_default()),
-            readings: vec![],
+            open: None,
+            readings: (0, vec![]),
+            book: None,
+            book_busy: None,
+            waiting_shot: None,
             waiting_text: None,
             next_id: 0,
             jobs,
@@ -226,6 +244,7 @@ impl App {
                     if let Some((text, add)) = self.waiting_text.take() {
                         self.item_text(&text, add);
                     }
+                    self.count_waiting();
                 }
                 Reply::Db(Err(e)) => self.db_error = Some(e),
                 Reply::Leagues(Ok(l)) => {
@@ -245,6 +264,23 @@ impl App {
                     }
                 }
                 Reply::Icon(i) => self.icons.put(i),
+                Reply::Pictures(n, of) => self.book_busy = Some((n, of)),
+                Reply::Book(r) => {
+                    self.book_busy = None;
+                    match r {
+                        Ok(b) => {
+                            self.book = Some(b);
+                            self.count_waiting();
+                        }
+                        Err(e) => {
+                            self.waiting_shot = None;
+                            self.note = Some(format!(
+                                "Картинки валюты не загрузились: {e}. Нажми ещё раз, \
+                                 продолжу с того же места."
+                            ));
+                        }
+                    }
+                }
                 Reply::Names(r) => {
                     self.names_busy = false;
                     match r {
@@ -304,10 +340,11 @@ impl App {
         // Every league has its own stash; park the old one on disk.
         if !self.stash.league.is_empty() && self.stash.league != self.cfg.league {
             let _ = store::save(&stash_file(&self.stash.league), &self.stash);
-            self.stash = store::load(&stash_file(&self.cfg.league)).unwrap_or_default();
+            let old: Stash = store::load(&stash_file(&self.cfg.league)).unwrap_or_default();
+            self.stash = old.upgraded();
         }
         if self.stash.league != self.cfg.league {
-            self.session.base = None;
+            self.session.bases.clear();
         }
         self.stash.league.clone_from(&self.cfg.league);
         self.actions.push(Action::Apply);
@@ -474,48 +511,141 @@ impl App {
         self.stash_changed();
     }
 
-    /// Counts the currency tab on a fresh screenshot.
-    pub fn tab_picture(&mut self, p: &Picture) {
+    /// Counts the open stash tab on a fresh screenshot.
+    pub fn tab_picture(&mut self, p: Picture) {
         self.tab = Tab::Stash;
         self.want_rates();
-        let Some(got) = self.reader.read(p) else {
-            self.note = Some(
-                "Не вижу валютной вкладки. Открой её, убери курсор с ячеек и нажми ещё раз.".into(),
-            );
-            let _ = store::save_picture("last-shot.bmp", p);
+        self.count_tab(p, trade::now());
+    }
+
+    fn count_waiting(&mut self) {
+        if let Some((p, time)) = self.waiting_shot.take() {
+            self.count_tab(p, time);
+        }
+    }
+
+    /// Pictures are only needed once somebody counts a tab.
+    fn want_book(&mut self) {
+        let Some(db) = self.db.as_ref().filter(|_| self.book_busy.is_none()) else {
             return;
         };
-        let doubtful = got.iter().filter(|r| !r.sure).count();
-        self.note = Some(match doubtful {
-            _ if got.is_empty() => "Во вкладке не нашлось ни одной стопки".into(),
-            0 => format!("Посчитано стопок: {}", got.len()),
-            n => format!("Посчитано стопок: {}, проверь выделенные: {n}", got.len()),
+        let want = db.pictures();
+        self.book = pictures::kept(&want);
+        if self.book.is_some() {
+            return;
+        }
+        self.book_busy = Some((0, want.len()));
+        let (out, wake) = (self.reply_to.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let tell = |n, of| {
+                let _ = out.send(Reply::Pictures(n, of));
+                wake();
+            };
+            let r = pictures::load(&want, &tell);
+            let _ = out.send(Reply::Book(r));
+            wake();
         });
-        let counts = got.iter().map(|r| (r.id.to_owned(), r.count)).collect();
-        let shot = Shot {
-            time: trade::now(),
-            counts,
+    }
+
+    fn count_tab(&mut self, p: Picture, time: u64) {
+        if self.book.is_none() {
+            self.want_book();
+        }
+        let Some(got) = tabs::look(&p, &self.reader, self.book.as_ref()) else {
+            self.note = Some(
+                "Не вижу вкладки тайника. Открой её, убери курсор с вещей и нажми ещё раз.".into(),
+            );
+            let _ = store::save_picture("last-shot.bmp", &p);
+            return;
         };
+        let ready = self.book.is_some();
+        if ready {
+            self.report(&got);
+            if got.strangers > 0 {
+                let _ = store::save_picture("last-shot.bmp", &p);
+            }
+        } else {
+            // The currency tab can be read without pictures, except for the
+            // free cells; the rest has to wait.
+            self.waiting_shot = Some((p, time));
+            self.note = None;
+            if got.kind != Kind::Currency {
+                return;
+            }
+        }
+        let cheap = |id: &String| self.rates.exalted(id).unwrap_or(f64::MAX);
+        let mut piles = vec![];
+        let mut digits = vec![];
+        for s in got.stacks {
+            let mut ids = s.ids;
+            // Nobody should find out later that the stash is worth less.
+            ids.sort_by(|a, b| cheap(a).total_cmp(&cheap(b)));
+            piles.push(Pile {
+                ids,
+                count: s.count,
+                check: !s.sure,
+                cells: s.cells,
+            });
+            digits.push((s.cells == 1 && !s.glyphs.is_empty()).then_some(Number {
+                count: s.count,
+                sure: s.sure,
+                glyphs: s.glyphs,
+            }));
+        }
+        let i = self.stash.put(Counted {
+            id: 0,
+            kind: got.kind,
+            label: got.label,
+            time,
+            piles,
+        });
+        let tab = &self.stash.tabs[i];
+        let (id, shot) = (tab.id, tab.shot());
         self.refresh_session();
-        self.session.counted(&shot);
-        self.stash.shot = Some(shot);
-        self.readings = got;
+        self.session.counted(id, &shot);
+        self.open = Some(id);
+        self.readings = (id, digits);
         self.stash_changed();
     }
 
-    pub fn doubtful(&self, id: &str) -> bool {
-        self.readings.iter().any(|r| r.id == id && !r.sure)
+    fn report(&mut self, got: &tabs::Found) {
+        let doubtful = got.stacks.iter().filter(|s| !s.sure).count();
+        let cells: u32 = got.stacks.iter().map(|s| s.cells).sum();
+        let mut note = match cells {
+            0 => "Валюты в этой вкладке не нашлось".to_owned(),
+            n => format!("Посчитано стопок: {n}"),
+        };
+        if doubtful > 0 {
+            note += &format!(", проверь выделенные: {doubtful}");
+        }
+        if got.strangers > 0 {
+            note += &format!(". Не узнал стопок: {}, в сумму они не вошли", got.strangers);
+        }
+        self.note = Some(note);
     }
 
     /// The user typed the right number over a misread one.
-    pub fn corrected(&mut self, id: &str, count: u32) {
-        let Some(r) = self.readings.iter_mut().find(|r| r.id == id) else {
+    pub fn corrected(&mut self, tab: u64, pile: usize, count: u32) {
+        if let Some(t) = self.stash.tabs.iter_mut().find(|t| t.id == tab)
+            && let Some(p) = t.piles.get_mut(pile)
+        {
+            p.check = false;
+        }
+        if self.readings.0 != tab {
             return;
-        };
-        if self.reader.learn(r, count) {
+        }
+        if let Some(Some(n)) = self.readings.1.get(pile)
+            && self.reader.learn(n, count)
+        {
             let _ = store::save("digits.json", &self.reader.learned());
         }
-        r.sure = true;
+    }
+
+    /// Forgets a tab: sold out, renamed or counted by mistake.
+    pub fn forget_tab(&mut self, id: u64) {
+        self.stash.tabs.retain(|t| t.id != id);
+        self.session.bases.retain(|(i, _)| *i != id);
+        self.stash_changed();
     }
 
     /// Reads the game's log, if the player agreed to that.
@@ -613,10 +743,10 @@ impl App {
     }
 
     pub fn stash_changed(&mut self) {
-        if let Some(s) = &self.stash.shot {
-            self.session.corrected(s);
-            self.save_session();
+        for s in &self.stash.tabs {
+            self.session.corrected(s.id, &s.shot());
         }
+        self.save_session();
         self.stash.league.clone_from(&self.cfg.league);
         self.stash.note(&(self.today)(), &self.rates);
         let _ = store::save("stash.json", &self.stash);
