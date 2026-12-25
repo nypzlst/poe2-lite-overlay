@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, Rect};
 
 /// Long enough not to happen by accident in a fight.
-const REST: Duration = Duration::from_secs(3);
+const REST: Duration = Duration::from_secs(2);
 /// The mouse may slip off the edge for a moment.
 const LEAVE: Duration = Duration::from_millis(400);
 
@@ -95,12 +95,12 @@ mod tests {
         assert!(!n.mouse(text, false, at(0)) && !n.mouse(text, false, at(9000)));
         // Passing by a button is not enough, and a click starts it all over.
         n.mouse(button, false, at(10_000));
-        assert!(n.mouse(button, false, at(12_900)) && n.rest > 0.9 && !n.awake);
-        assert!(n.mouse(button, true, at(12_950)) && n.rest == 0.0);
-        n.mouse(button, false, at(13_000));
-        n.mouse(button, false, at(15_900));
+        assert!(n.mouse(button, false, at(11_900)) && n.rest > 0.9 && !n.awake);
+        assert!(n.mouse(button, true, at(11_950)) && n.rest == 0.0);
+        n.mouse(button, false, at(12_000));
+        n.mouse(button, false, at(13_900));
         assert!(!n.awake);
-        assert!(n.mouse(button, false, at(16_000)) && n.awake);
+        assert!(n.mouse(button, false, at(14_000)) && n.awake);
 
         // Awake as long as the mouse is on it or drags it.
         assert!(!n.mouse(text, false, at(30_000)) && n.awake);
