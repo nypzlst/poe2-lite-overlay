@@ -716,7 +716,7 @@ impl App {
     }
 
     pub fn deal_step(&mut self, id: u64, step: Step) {
-        if let Some(line) = self.deals.press(id, step) {
+        if let Some(line) = self.deals.press(id, step, local_now()) {
             self.actions.push(Action::Say(line));
         }
     }

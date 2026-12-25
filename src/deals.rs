@@ -25,7 +25,6 @@ const PORTION: u64 = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Invite,
-    Visit,
     Trade,
     Thank,
 }
@@ -64,6 +63,15 @@ pub struct Deal {
 }
 
 impl Deal {
+    /// Buying is up to the seller: they invite and they trade.
+    pub fn steps(&self) -> &'static [Step] {
+        if self.ask.incoming {
+            &[Step::Invite, Step::Trade, Step::Thank]
+        } else {
+            &[Step::Thank]
+        }
+    }
+
     /// The one chat line this button stands for.
     pub fn command(&self, step: Step) -> Option<String> {
         let who = &self.ask.who;
@@ -72,7 +80,6 @@ impl Deal {
         }
         Some(match step {
             Step::Invite => format!("/invite {who}"),
-            Step::Visit => format!("/hideout {who}"),
             Step::Trade => format!("/tradewith {who}"),
             Step::Thank if self.ask.russian => format!("@{who} Спасибо!"),
             Step::Thank => format!("@{who} Thanks!"),
@@ -382,7 +389,7 @@ impl Deals {
         let fit = |d: &Deal| match d.step {
             Some(Step::Trade) => 4 + u32::from(d.here),
             _ if d.here => 3,
-            Some(Step::Invite | Step::Visit) => 2,
+            Some(Step::Invite) => 2,
             _ => 1,
         };
         let open = || self.list.iter().filter(|d| d.done.is_none());
@@ -403,11 +410,14 @@ impl Deals {
         true
     }
 
-    /// The button was pressed: what goes to the chat.
-    pub fn press(&mut self, id: u64, step: Step) -> Option<String> {
+    /// The button was pressed: what goes to the chat. Thanks are the end of it.
+    pub fn press(&mut self, id: u64, step: Step, now: u64) -> Option<String> {
         let d = self.list.iter_mut().find(|d| d.id == id)?;
         let line = d.command(step)?;
         d.step = Some(step);
+        if step == Step::Thank {
+            d.done = d.done.or(Some(now));
+        }
         Some(line)
     }
 
@@ -590,7 +600,7 @@ mod tests {
             0,
             &["@From /leave: Hi, I would like to buy your a in b"],
         );
-        assert_eq!(d.press(1, Step::Invite), None);
+        assert_eq!(d.press(1, Step::Invite, 0), None);
     }
 
     #[test]
@@ -598,13 +608,13 @@ mod tests {
         let mut d = Deals::default();
         assert!(feed(&mut d, 100, &[BUYER]));
         assert_eq!(
-            d.press(1, Step::Invite).as_deref(),
+            d.press(1, Step::Invite, 110).as_deref(),
             Some("/invite Kupets_One")
         );
         assert!(feed(&mut d, 130, &[": Kupets_One присоединился."]));
         assert!(d.list[0].here);
         assert_eq!(
-            d.press(1, Step::Trade).as_deref(),
+            d.press(1, Step::Trade, 135).as_deref(),
             Some("/tradewith Kupets_One")
         );
         // Changed their mind once, then took it.
@@ -612,7 +622,7 @@ mod tests {
         assert!(feed(&mut d, 150, &[": Сделка совершена."]));
         assert_eq!(d.list[0].done, Some(150));
         assert_eq!(
-            d.press(1, Step::Thank).as_deref(),
+            d.press(1, Step::Thank, 160).as_deref(),
             Some("@Kupets_One Спасибо!")
         );
         assert!(!d.tidy_up(170) && d.tidy_up(180) && d.list.is_empty());
@@ -642,13 +652,12 @@ mod tests {
         feed(&mut d, 0, &[SELLER]);
         assert!(feed(&mut d, 5, &[": Сделка совершена."]));
         assert_eq!((d.list[0].done, d.list[0].maybe), (None, true));
-        // On the way to the seller there is no doubt left.
-        assert_eq!(
-            d.press(1, Step::Visit).as_deref(),
-            Some("/hideout SellerTwo")
-        );
-        feed(&mut d, 9, &[": Сделка совершена."]);
+        // Nothing but thanks can be said to a seller, and that ends it.
+        assert_eq!(d.list[0].steps(), [Step::Thank]);
+        let line = d.press(1, Step::Thank, 9);
+        assert_eq!(line.as_deref(), Some("@SellerTwo Thanks!"));
         assert_eq!(d.list[0].done, Some(9));
+        assert!(!d.tidy_up(38) && d.tidy_up(39) && d.list.is_empty());
     }
 
     #[test]

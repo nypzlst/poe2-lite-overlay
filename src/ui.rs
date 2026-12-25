@@ -434,13 +434,12 @@ fn deals(ui: &mut Ui, app: &mut App) {
             });
             deal(ui, app, d);
             ui.horizontal(|ui| {
-                let first = if d.ask.incoming {
-                    (Step::Invite, "Пригласить")
-                } else {
-                    (Step::Visit, "В убежище")
-                };
-                for (step, name) in [first, (Step::Trade, "Обмен"), (Step::Thank, "Спасибо")]
-                {
+                for &step in d.steps() {
+                    let name = match step {
+                        Step::Invite => "Пригласить",
+                        Step::Trade => "Обмен",
+                        Step::Thank => "Спасибо",
+                    };
                     let Some(line) = d.command(step) else {
                         continue;
                     };
