@@ -184,7 +184,7 @@ fn write(all: &HashMap<String, Raw>) -> Vec<u8> {
 
 /// The book from disk, if it knows every wanted picture.
 pub fn kept(want: &Wanted) -> Option<Book> {
-    let have = read(&fs::read(store::dir().join(FILE)).ok()?)?;
+    let have = read(&fs::read(store::cache().join(FILE)).ok()?)?;
     let all = want.iter().all(|(p, _)| have.contains_key(p));
     all.then(|| book(want, &have))
 }
@@ -199,7 +199,7 @@ fn book(want: &Wanted, have: &HashMap<String, Raw>) -> Book {
 
 /// Fetches the missing pictures; `tell` gets `(done, of)`.
 pub fn load(want: &Wanted, tell: &(dyn Fn(usize, usize) + Sync)) -> Result<Book, String> {
-    let file = store::dir().join(FILE);
+    let file = store::cache().join(FILE);
     let mut have = fs::read(&file)
         .ok()
         .and_then(|b| read(&b))

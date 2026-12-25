@@ -204,7 +204,7 @@ impl App {
         let kept: Option<Config> = store::load("config.json");
         let first_run = kept.is_none();
         let cfg = kept.unwrap_or_default();
-        let rates: Rates = store::load("rates.json").unwrap_or_default();
+        let rates: Rates = store::load_cached("rates.json").unwrap_or_default();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
         let _ = jobs.send(Job::Dictionaries(cfg.lang));
@@ -333,7 +333,7 @@ impl App {
                         Ok(r) if r.league == self.cfg.league => {
                             self.rates = r;
                             self.rates_error = None;
-                            let _ = store::save("rates.json", &self.rates);
+                            let _ = store::save_cached("rates.json", &self.rates);
                             self.stash_changed();
                             if let Some((text, add)) = self.waiting_text.take() {
                                 self.item_text(&text, add);
@@ -376,7 +376,7 @@ impl App {
     pub fn set_league(&mut self, league: String) {
         self.cfg.league = league;
         if self.rates.league != self.cfg.league {
-            self.rates = store::load("rates.json")
+            self.rates = store::load_cached("rates.json")
                 .filter(|r: &Rates| r.league == self.cfg.league)
                 .unwrap_or_default();
         }

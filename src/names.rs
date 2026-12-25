@@ -88,7 +88,7 @@ impl Names {
     /// What an earlier start has left, if it is still good enough. A gem it
     /// does not know means that the game has been updated since.
     pub fn kept<'a>(lang: Lang, gems: impl IntoIterator<Item = &'a str>) -> (Option<Self>, bool) {
-        let Some(n) = store::load::<Self>(&lang.file(FILE)) else {
+        let Some(n) = store::load_cached::<Self>(&lang.file(FILE)) else {
             return (None, false);
         };
         let fresh = n.fresh(gems, trade::now());
@@ -133,7 +133,7 @@ impl Names {
             let en = get(http, Lang::En.host(), stats)?;
             n.modifiers(en, get(http, lang.host(), stats)?);
         }
-        let _ = store::save(&lang.file(FILE), &n);
+        let _ = store::save_cached(&lang.file(FILE), &n);
         Ok(n)
     }
 

@@ -125,7 +125,7 @@ fn load(http: &mut Option<Client>, j: &Job) -> Option<ColorImage> {
     if j.id.is_empty() || !j.id.chars().all(plain) {
         return None;
     }
-    let dir = store::dir().join("icons");
+    let dir = store::cache().join("icons");
     let file = dir.join(format!("{}.png", j.id));
     if let Some(i) = file.exists().then(|| decode(&file, j.px)).flatten() {
         return Some(i);
@@ -163,7 +163,7 @@ pub fn fetch(http: &Client, path: &str) -> Result<Option<(usize, usize, Vec<u32>
     let Some(body) = png(http, path)? else {
         return Ok(None);
     };
-    let tmp = store::dir().join("picture.tmp");
+    let tmp = store::cache().join("picture.tmp");
     fs::write(&tmp, body).map_err(|e| e.to_string())?;
     let got = gdi().then(|| open(&tmp)).flatten();
     let _ = fs::remove_file(&tmp);

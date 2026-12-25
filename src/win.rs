@@ -1526,8 +1526,8 @@ fn pick_guide(owner: HWND) -> Option<PathBuf> {
 }
 
 /// Documents and downloads may have been moved to another drive.
-fn folders() -> Folders {
-    let known = |id: &GUID| unsafe {
+fn known(id: &GUID) -> Option<PathBuf> {
+    unsafe {
         let mut p: *mut u16 = null_mut();
         let ok = SHGetKnownFolderPath(id, 0, null_mut(), &mut p) == 0 && !p.is_null();
         let dir = ok.then(|| {
@@ -1536,9 +1536,16 @@ fn folders() -> Folders {
         });
         CoTaskMemFree(p.cast());
         dir
-    };
+    }
+}
+
+pub fn documents() -> Option<PathBuf> {
+    known(&FOLDERID_Documents)
+}
+
+fn folders() -> Folders {
     Folders {
-        game: known(&FOLDERID_Documents).map(|d| d.join("My Games").join("Path of Exile 2")),
+        game: documents().map(|d| d.join("My Games").join("Path of Exile 2")),
         downloads: known(&FOLDERID_Downloads),
     }
 }

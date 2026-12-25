@@ -116,7 +116,7 @@ const LOG: &str = r#"2026/12/25 18:02:00 ***** LOG FILE OPENING *****
 fn main() {
     let dir = std::env::args().nth(1).expect("output folder");
     // Made-up data must not get into the real settings.
-    unsafe { std::env::set_var("LOCALAPPDATA", format!("{dir}/data")) };
+    unsafe { std::env::set_var(poe2_lite_overlay::store::ELSEWHERE, format!("{dir}/data")) };
     let mut app = App::new(|| "2026-12-25".into(), || {});
     let ctx = egui::Context::default();
     ui::style(&ctx);
