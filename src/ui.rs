@@ -8,7 +8,7 @@ use egui::{
     Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, vec2,
 };
 
-use crate::app::{Action, App, Look, Tab};
+use crate::app::{Action, App, Look, Tab, Update};
 use crate::config::Slot;
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
@@ -17,6 +17,7 @@ use crate::query::{Filter, Tag};
 use crate::stash::Price;
 use crate::statdb::{Db, Kind};
 use crate::trade::{self, now};
+use crate::update;
 
 /// Panel width in points; the height follows the content up to a limit.
 pub const WIDTH: f32 = 440.0;
@@ -245,6 +246,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                 ui.set_max_height(max_height - 26.0);
                 header(ui, app);
                 ui.add_space(2.0);
+                new_version(ui, app);
                 if let Some(n) = &app.note {
                     ui.colored_label(GOLD, n);
                 }
@@ -264,6 +266,23 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                 }
             });
         });
+}
+
+/// Never restarts on its own: the user may be in the middle of a fight.
+fn new_version(ui: &mut Ui, app: &mut App) {
+    let Update::Ready(v) = &app.update else {
+        return;
+    };
+    let text = format!("Версия {v} установлена");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).color(GOOD));
+        if ui.button("Перезапустить").clicked() {
+            app.actions.push(Action::Restart);
+        }
+        if ui.button("Что нового").clicked() {
+            app.actions.push(Action::Open(update::PAGE.into()));
+        }
+    });
 }
 
 fn header(ui: &mut Ui, app: &mut App) {
@@ -1056,6 +1075,9 @@ fn settings(ui: &mut Ui, app: &mut App) {
             {
                 app.actions.push(Action::Autostart(auto));
             }
+            apply |= ui
+                .checkbox(&mut app.cfg.auto_update, "Обновлять автоматически")
+                .changed();
             ui.add_space(6.0);
             section(ui, "Клавиши", None);
             for s in Slot::ALL {
@@ -1090,7 +1112,23 @@ fn settings(ui: &mut Ui, app: &mut App) {
                     app.actions.push(Action::Quit);
                 }
             });
-            ui.label(small(concat!("Версия ", env!("CARGO_PKG_VERSION"))));
+            ui.horizontal(|ui| {
+                ui.label(small(format!("Версия {}", update::VERSION)));
+                let idle = !matches!(app.update, Update::Busy | Update::Ready(_));
+                let b = egui::Button::new(RichText::new("Проверить обновления").size(12.0));
+                if ui.add_enabled(idle, b).clicked() {
+                    app.check_updates(true);
+                }
+                match &app.update {
+                    Update::Busy => _ = ui.label(small("Проверяю…")),
+                    Update::Current => _ = ui.label(small("Новее пока нет")),
+                    _ => {}
+                }
+            });
+            if let Update::Failed(e) = &app.update {
+                let text = format!("Обновление не удалось: {e}");
+                ui.label(RichText::new(text).size(12.0).color(BAD));
+            }
             // Wording required by the GGG developer policy.
             ui.label(small(
                 "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.",

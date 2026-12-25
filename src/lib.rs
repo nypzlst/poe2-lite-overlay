@@ -12,5 +12,6 @@ pub mod store;
 pub mod text;
 pub mod trade;
 pub mod ui;
+pub mod update;
 pub mod vision;
 pub mod win;

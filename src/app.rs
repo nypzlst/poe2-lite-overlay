@@ -18,6 +18,7 @@ use crate::stash::{Kept, Price, Shot, Stash};
 use crate::statdb::Db;
 use crate::store;
 use crate::trade::{self, Error, Found, Trade};
+use crate::update;
 use crate::vision::{Picture, Reader, Reading};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub enum Action {
     /// Settings changed: save them and register the hotkeys again.
     Apply,
     Autostart(bool),
+    /// Close and start the version that is on disk now.
+    Restart,
     Quit,
 }
 
@@ -59,6 +62,17 @@ enum Reply {
     Lots(Result<Found, Error>),
     Rates(Result<Rates, String>),
     Icon(Loaded),
+    Updated(Result<Option<String>, String>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Update {
+    Unknown,
+    Busy,
+    Current,
+    /// Installed, runs from the next start.
+    Ready(String),
+    Failed(String),
 }
 
 pub enum Look {
@@ -104,6 +118,8 @@ pub struct App {
     pub note: Option<String>,
     pub stash: Stash,
     pub icons: Icons,
+    pub update: Update,
+    update_time: Option<Instant>,
     pub lots: Look,
     pub rate_filter: String,
     /// Waiting for a new key combination for this slot.
@@ -155,6 +171,8 @@ impl App {
             note: None,
             stash,
             icons,
+            update: Update::Unknown,
+            update_time: None,
             lots: Look::Idle,
             rate_filter: String::new(),
             rebinding: None,
@@ -203,6 +221,13 @@ impl App {
                     }
                 }
                 Reply::Icon(i) => self.icons.put(i),
+                Reply::Updated(r) => {
+                    self.update = match r {
+                        Ok(Some(v)) => Update::Ready(v),
+                        Ok(None) => Update::Current,
+                        Err(e) => Update::Failed(e),
+                    }
+                }
                 Reply::Lots(r) => self.lots = Look::from(r),
                 Reply::Rates(r) => {
                     self.rates_busy = false;
@@ -267,6 +292,26 @@ impl App {
         thread::spawn(move || {
             let r = Client::new().and_then(|c| Rates::load(&c, &league));
             let _ = out.send(Reply::Rates(r));
+            wake();
+        });
+    }
+
+    /// Looks for a new version at the start and then, if the program is in
+    /// use, a few times a day. `now` is the user pressing the button.
+    pub fn check_updates(&mut self, now: bool) {
+        let recent = self
+            .update_time
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(6 * 3600));
+        let skip = !now && (recent || !self.cfg.auto_update || cfg!(debug_assertions));
+        if skip || matches!(self.update, Update::Busy | Update::Ready(_)) {
+            return;
+        }
+        self.update = Update::Busy;
+        self.update_time = Some(Instant::now());
+        let (out, wake) = (self.reply_to.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let r = Client::new().and_then(|c| update::run(&c));
+            let _ = out.send(Reply::Updated(r));
             wake();
         });
     }

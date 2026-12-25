@@ -35,7 +35,7 @@ use crate::app::{Action, App, Tab};
 use crate::config::{ALT, CTRL, Hotkey, SHIFT, Slot};
 use crate::item;
 use crate::raster::{Canvas, Painter};
-use crate::{store, ui, vision};
+use crate::{store, ui, update, vision};
 
 /// The game's window title is the same in every language.
 const GAME: &str = "Path of Exile 2";
@@ -143,6 +143,7 @@ struct Host {
     soon: bool,
     /// What the surface shows now, to skip frames that change nothing.
     drawn: Vec<egui::epaint::ClippedShape>,
+    restart: bool,
 }
 
 /// Work that re-enters the window procedure and so must run unborrowed.
@@ -155,7 +156,7 @@ enum After {
 
 pub fn run() {
     unsafe {
-        CreateMutexW(null(), 1, wide("poe2-lite-overlay").as_ptr());
+        let only = CreateMutexW(null(), 1, wide("poe2-lite-overlay").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let other = FindWindowW(wide(NAME).as_ptr(), null());
             if !other.is_null() {
@@ -163,6 +164,9 @@ pub fn run() {
             }
             return;
         }
+        // Known before an update renames the file under us.
+        let exe = std::env::current_exe();
+        std::thread::spawn(update::clean);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         let class = wide(NAME);
@@ -194,6 +198,7 @@ pub fn run() {
             PostMessageW(target as HWND, WM_WAKE, 0, 0);
         });
         app.autostart = autostart();
+        app.check_updates(false);
         let ctx = egui::Context::default();
         ui::style(&ctx);
         let host = Host {
@@ -216,6 +221,7 @@ pub fn run() {
             tracking: false,
             soon: false,
             drawn: vec![],
+            restart: false,
         };
         HOST.with(|h| *h.borrow_mut() = Some(host));
         tray(hwnd, NIM_ADD);
@@ -237,7 +243,14 @@ pub fn run() {
         }
         tray(hwnd, NIM_DELETE);
         // Drop the worker channels before the process goes away.
-        HOST.with(|h| h.borrow_mut().take());
+        let host = HOST.with(|h| h.borrow_mut().take());
+        if host.is_some_and(|h| h.restart)
+            && let Ok(exe) = exe
+        {
+            // The new copy must not find this one still holding the place.
+            CloseHandle(only);
+            let _ = std::process::Command::new(exe).spawn();
+        }
     }
 }
 
@@ -753,6 +766,7 @@ impl Host {
                 ((r.left, r.top, r.right - r.left, r.bottom - r.top), true)
             },
         };
+        self.app.check_updates(false);
         let (x, y, w, h) = area;
         let scale = (h as f32 / 1080.0).clamp(0.75, 3.0) * self.app.cfg.scale;
         let (pw, ph) = ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32);
@@ -957,6 +971,11 @@ impl Host {
                 Action::Autostart(on) => {
                     set_autostart(on);
                     self.app.autostart = autostart();
+                }
+                Action::Restart => {
+                    self.restart = true;
+                    self.hide(after);
+                    after.push(After::Destroy);
                 }
                 Action::Quit => after.push(After::Destroy),
             }
