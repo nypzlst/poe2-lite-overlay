@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -16,25 +16,57 @@ use crate::vision::Picture;
 
 const DICT_AGE: Duration = Duration::from_secs(24 * 3600);
 
-/// `data` beside the exe keeps the program portable; if that folder is
-/// read-only the usual per-user location is used instead.
+const CONFIG: &str = "config.json";
+
+/// One place per user, wherever the exe is started from: settings used to lie
+/// beside it, and a copy in another folder knew nothing about them.
 pub fn dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let beside = std::env::current_exe()
             .ok()
             .and_then(|p| Some(p.parent()?.join("data")));
-        let local =
+        let shared =
             std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("poe2-lite-overlay"));
-        [beside, local]
-            .into_iter()
-            .flatten()
-            .find(|d| fs::create_dir_all(d).is_ok() && writable(d))
-            .unwrap_or_else(|| PathBuf::from("data"))
+        settle(beside, shared)
     })
 }
 
-fn writable(d: &std::path::Path) -> bool {
+fn settle(beside: Option<PathBuf>, shared: Option<PathBuf>) -> PathBuf {
+    let usable = |d: &PathBuf| fs::create_dir_all(d).is_ok() && writable(d);
+    if let Some(to) = shared.filter(usable) {
+        let from = beside
+            .as_ref()
+            .filter(|d| d.join(CONFIG).exists() && !to.join(CONFIG).exists());
+        if from.is_none_or(|d| bring(d, &to).is_ok()) {
+            return to;
+        }
+    }
+    beside
+        .filter(usable)
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
+
+/// Copies everything an older version kept beside the exe. The original stays
+/// where it is. Settings go last: without them the next start tries again.
+fn bring(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for f in fs::read_dir(from)? {
+        let f = f?;
+        let name = f.file_name();
+        if f.file_type()?.is_dir() {
+            bring(&f.path(), &to.join(&name))?;
+        } else if name != CONFIG {
+            fs::copy(f.path(), to.join(&name))?;
+        }
+    }
+    if from.join(CONFIG).exists() {
+        fs::copy(from.join(CONFIG), to.join(CONFIG))?;
+    }
+    Ok(())
+}
+
+fn writable(d: &Path) -> bool {
     let probe = d.join(".probe");
     let ok = fs::write(&probe, b"").is_ok();
     let _ = fs::remove_file(probe);
@@ -140,5 +172,44 @@ pub fn leagues(http: &Client) -> Result<Vec<String>, String> {
         Err("Сайт не вернул список лиг".into())
     } else {
         Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_follow_the_player_not_the_exe() {
+        let root = std::env::temp_dir().join(format!("poe2lo-store-{}", std::process::id()));
+        let (old, other, shared) = (root.join("a"), root.join("b"), root.join("shared"));
+        let read = |d: &Path, n: &str| fs::read_to_string(d.join(n)).unwrap();
+        fs::create_dir_all(old.join("icons")).unwrap();
+        fs::write(old.join(CONFIG), "keys").unwrap();
+        fs::write(old.join("stash.json"), "stash").unwrap();
+        fs::write(old.join("icons").join("x.png"), "icon").unwrap();
+
+        // First start of the new version: everything moves in.
+        assert_eq!(settle(Some(old.clone()), Some(shared.clone())), shared);
+        assert_eq!(read(&shared, CONFIG), "keys");
+        assert_eq!(read(&shared, "stash.json"), "stash");
+        assert_eq!(read(&shared.join("icons"), "x.png"), "icon");
+        assert_eq!(read(&old, CONFIG), "keys");
+
+        // Changed since then: an old folder must not overwrite it.
+        fs::write(shared.join(CONFIG), "new keys").unwrap();
+        assert_eq!(settle(Some(old.clone()), Some(shared.clone())), shared);
+        assert_eq!(read(&shared, CONFIG), "new keys");
+
+        // Started from somewhere else: the same settings, no new folder.
+        assert_eq!(settle(Some(other.clone()), Some(shared.clone())), shared);
+        assert!(!other.exists());
+
+        // The usual place is out of reach: beside the exe, as before.
+        fs::write(root.join("file"), "").unwrap();
+        let blocked = root.join("file").join("x");
+        assert_eq!(settle(Some(old.clone()), Some(blocked)), old);
+        assert_eq!(settle(Some(old.clone()), None), old);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
