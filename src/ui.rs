@@ -12,6 +12,7 @@ use egui::{
 
 use crate::app::{Action, App, Check, Look, Tab, Update};
 use crate::config::Slot;
+use crate::deals::{Deal, Step};
 use crate::guide::{Block, File, Place, State};
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
@@ -261,8 +262,12 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
             outer.show(ui, |ui| {
                 ui.set_width(WIDTH - 26.0);
                 ui.set_max_height(max_height - 26.0);
+                if app.small {
+                    return deals(ui, app);
+                }
                 header(ui, app);
                 ui.add_space(2.0);
+                deals_line(ui, app);
                 new_version(ui, app);
                 if let Some(n) = &app.note {
                     ui.colored_label(GOLD, n);
@@ -348,6 +353,133 @@ fn header(ui: &mut Ui, app: &mut App) {
         });
     });
     ui.separator();
+}
+
+// ---------------------------------------------------------------- deals
+
+const DEAL_USE: &str = "Пишешь продавцу, и появляется окошко: что и у кого покупаешь, за \
+сколько и сколько уже ждёшь. Когда хотят купить у тебя, оно тоже появится. Для этого программа следит за журналом игры и из чата \
+берёт только запросы на обмен. Ничего не хранит и не отправляет.";
+/// The rest waits until there is room.
+const DEALS: usize = 4;
+
+/// The panel hides the small window; this line leads back to it.
+fn deals_line(ui: &mut Ui, app: &mut App) {
+    let n = app.deals.list.iter().filter(|d| d.done.is_none()).count();
+    if n == 0 {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.colored_label(GOLD, format!("Запросов на обмен: {n}"));
+        if ui.button(RichText::new("Показать").size(13.0)).clicked() {
+            app.actions.push(Action::Close);
+        }
+    });
+}
+
+fn deals(ui: &mut Ui, app: &mut App) {
+    let now = crate::session::local_now();
+    let (mut pressed, mut closed) = (None, None);
+    for (n, d) in app.deals.list.iter().take(DEALS).enumerate() {
+        if n > 0 {
+            ui.separator();
+        }
+        ui.push_id(d.id, |ui| {
+            row(ui, 20.0, rtl(), |ui| {
+                let x = egui::Button::new(strong("×", 18.0)).frame(false);
+                if ui.add(x).on_hover_text("Убрать").clicked() {
+                    closed = Some(d.id);
+                }
+                let time = span(d.done.unwrap_or(now).saturating_sub(d.since));
+                if d.ask.incoming {
+                    ui.label(small(time));
+                } else {
+                    let what = if d.done.is_some() {
+                        "за"
+                    } else {
+                        "ждёшь"
+                    };
+                    ui.label(strong(format!("{what} {time}"), 14.0));
+                }
+                ui.with_layout(ltr(), |ui| {
+                    let who = &d.ask.who;
+                    let t = if d.ask.incoming {
+                        format!("{who} покупает у тебя")
+                    } else {
+                        format!("Ты покупаешь у {who}")
+                    };
+                    ui.add(Label::new(RichText::new(t).color(GOLD)).truncate());
+                });
+            });
+            deal(ui, app, d);
+            ui.horizontal(|ui| {
+                let first = if d.ask.incoming {
+                    (Step::Invite, "Пригласить")
+                } else {
+                    (Step::Visit, "В убежище")
+                };
+                for (step, name) in [first, (Step::Trade, "Обмен"), (Step::Thank, "Спасибо")]
+                {
+                    let Some(line) = d.command(step) else {
+                        continue;
+                    };
+                    let b = egui::Button::new(name).selected(d.step == Some(step));
+                    let b = ui.add(b);
+                    if b.on_hover_text(format!("Напишет в чат: {line}")).clicked() {
+                        pressed = Some((d.id, step));
+                    }
+                }
+                if d.done.is_some() {
+                    ui.colored_label(GOOD, "Сделка совершена");
+                } else if d.here {
+                    ui.colored_label(GOOD, "Уже здесь");
+                } else if d.maybe {
+                    ui.colored_label(GOLD, "Уже куплено? Закрой ×");
+                }
+            });
+        });
+    }
+    let more = app.deals.list.len().saturating_sub(DEALS);
+    if more > 0 {
+        ui.separator();
+        ui.label(small(format!("Ещё запросов: {more}")));
+    }
+    if let Some((id, step)) = pressed {
+        app.deal_step(id, step);
+    }
+    if let Some(id) = closed {
+        app.deals.close(id);
+    }
+}
+
+fn deal(ui: &mut Ui, app: &App, d: &Deal) {
+    let ask = &d.ask;
+    let name = ui.add(Label::new(strong(&ask.item, 15.0)).truncate());
+    name.on_hover_text(&ask.item);
+    ui.horizontal(|ui| {
+        match &ask.price {
+            Some((n, id)) => {
+                icon(ui, app.art(), id, 20.0);
+                let name = currency(id, app.db.as_deref());
+                ui.label(strong(format!("{} {name}", num(*n)), 15.0).color(GOLD));
+            }
+            None => {
+                ui.label("цена не указана");
+            }
+        }
+        if ask.incoming
+            && let Some((tab, column, row)) = &ask.place
+        {
+            let t = format!("«{tab}», {column} столбец, {row} ряд");
+            ui.add(Label::new(t).truncate());
+        }
+    });
+    if !ask.extra.is_empty() {
+        ui.add(Label::new(small(&ask.extra)).wrap());
+    }
+    if d.times > 1 {
+        ui.label(small(format!("Сообщений: {}", d.times)));
+    }
 }
 
 // ---------------------------------------------------------------- price
@@ -1916,7 +2048,7 @@ fn no_news(ui: &mut Ui, app: &mut App, state: State, time: u64) {
 // ---------------------------------------------------------------- session
 
 const LOG_USE: &str = "Программа берёт из журнала игры (logs\\Client.txt) карты, время, уровни и \
-смерти. Чат пропускается. Журнал читается, только когда открыта вкладка «Сессия» или «Карты», \
+смерти. Чат для этого не нужен и пропускается. Журнал читается, только когда открыта вкладка «Сессия» или «Карты», \
 проверяется путевой камень или считается стеш, и никуда не отправляется.";
 
 /// `5:45`, or `1 ч 12 мин` when seconds no longer matter.
@@ -2267,6 +2399,10 @@ fn settings(ui: &mut Ui, app: &mut App) {
         apply |= ui
             .checkbox(&mut app.cfg.read_log, "Читать журнал игры для статистики")
             .on_hover_text(LOG_USE)
+            .changed();
+        apply |= ui
+            .checkbox(&mut app.cfg.deals, "Окошко личного обмена")
+            .on_hover_text(DEAL_USE)
             .changed();
         ui.add_space(6.0);
         section(ui, "Клавиши", None);

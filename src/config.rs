@@ -89,6 +89,10 @@ pub struct Config {
     pub auto_update: bool,
     /// The player allowed reading the game's own log.
     pub read_log: bool,
+    /// The player allowed looking for trade requests in the chat.
+    pub deals: bool,
+    /// Where the small window with them has been put.
+    pub deals_place: Option<(i32, i32)>,
     pub game_dir: String,
     /// In exalted orbs: cheaper things are not worth the trouble of selling.
     pub junk: f64,
@@ -117,6 +121,8 @@ impl Default for Config {
             account: String::new(),
             auto_update: true,
             read_log: false,
+            deals: false,
+            deals_place: None,
             game_dir: String::new(),
             junk: 5.0,
             tried: false,

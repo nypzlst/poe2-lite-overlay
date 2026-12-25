@@ -151,6 +151,7 @@ fn main() {
     app.item_text("Класс предмета: Валюта для размещения\nРедкость: Валюта\nСфера хаоса\n--------\nРазмер стопки: 15/20", false);
     s.save(&mut app, "4-currency");
     dragging(&mut s, &mut app);
+    trades(&mut s, &mut app);
     // For pictures that everybody may see: nothing from a real stash.
     let public = std::env::var("PUBLIC").is_ok();
     if public {
@@ -256,6 +257,70 @@ fn dragging(s: &mut Shot, app: &mut App) {
     let hits = (60..900).step_by(12).map(|y| pos2(60.0, y as f32));
     let moved = hits.filter(|p| pull(s, app, *p, 40.0).0).count();
     assert_eq!(moved, 70, "за текст и кнопки");
+}
+
+/// Requests come from a log written on the spot; all names are made up.
+fn trades(s: &mut Shot, app: &mut App) {
+    use poe2_lite_overlay::deals::Step;
+    use std::io::Write;
+    let game = format!("{}/game", s.dir);
+    std::fs::create_dir_all(format!("{game}/logs")).unwrap();
+    let path = format!("{game}/logs/Client.txt");
+    std::fs::write(&path, "").unwrap();
+    let say = |lines: &[&str]| {
+        let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+        for l in lines {
+            writeln!(f, "2026/12/25 17:20:01 1 a [INFO Client 1] {l}\r").unwrap();
+        }
+    };
+    let kept = app.cfg.clone();
+    (app.cfg.deals, app.cfg.game_dir) = (true, game);
+    app.note = None;
+    app.small = true;
+    app.follow_deals();
+    say(&[
+        "@От Morozko_Frost: Здравствуйте, хочу купить у вас Чёрное сердце, Железное кольцо за 40 \
+         exalted в лиге Conquerors of Wraeclast (секция \"премка\"; позиция: 5 столбец, 3 ряд)",
+    ]);
+    assert!(app.follow_deals());
+    s.save(app, "3a-deal");
+    say(&[
+        ": Morozko_Frost присоединился.",
+        "@Кому RingSmith: Hi, I would like to buy your Doom Loop, Amethyst Ring of the Very Long \
+         Name listed for 1.5 divine in Conquerors of Wraeclast (stash tab \"b\"; position: left \
+         3, top 7)",
+        "@От Ded_Pihto: Здравствуйте, хочу купить у вас Фокус из слоновой кости за 3 chaos в лиге \
+         Conquerors of Wraeclast (секция \"продажа всякого барахла\"; позиция: 11 столбец, 12 \
+         ряд) а за 2 отдашь? очень надо, играю этим билдом первый раз",
+        "@От Ded_Pihto: Здравствуйте, хочу купить у вас Фокус из слоновой кости за 3 chaos в лиге \
+         Conquerors of Wraeclast (секция \"продажа всякого барахла\"; позиция: 11 столбец, 12 ряд)",
+    ]);
+    for i in 0..3 {
+        let l = format!("@От Kto_{i}: Здравствуйте, хочу купить у вас Кольцо в лиге Standard");
+        say(&[&l]);
+    }
+    assert!(app.follow_deals());
+    let id = app.deals.list[0].id;
+    app.deal_step(id, Step::Trade);
+    assert!(matches!(&app.actions[..], [Action::Say(l)] if l == "/tradewith Morozko_Frost"));
+    app.actions.clear();
+    say(&[": Сделка совершена."]);
+    app.follow_deals();
+    s.save(app, "3b-deals");
+    app.deals.stop();
+    app.follow_deals();
+    say(&[
+        "@Кому RingSmith: Hi, I would like to buy your Doom Loop, Amethyst Ring listed for 1.5 \
+         divine in Conquerors of Wraeclast (stash tab \"b\"; position: left 3, top 7)",
+        ": Сделка совершена.",
+    ]);
+    app.follow_deals();
+    s.save(app, "3d-deal-maybe");
+    app.small = false;
+    app.tab = Tab::Price;
+    s.save(app, "3c-deals-panel");
+    app.deals.stop();
+    app.cfg = kept;
 }
 
 fn guides(s: &mut Shot, app: &mut App) {

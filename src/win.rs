@@ -59,6 +59,8 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const TIMER_PAINT: usize = 1;
 const TIMER_COPY: usize = 2;
 const TIMER_RELEASE: usize = 3;
+const TIMER_DEALS: usize = 4;
+const TIMER_CHAT: usize = 5;
 const HOTKEY_ESC: i32 = 100;
 /// Clipboard text of an item never comes near this.
 const MAX_CLIP: usize = 64 * 1024;
@@ -146,6 +148,7 @@ struct Host {
     copying: Option<bool>,
     /// Keys we still have to let go of.
     release: Vec<(VIRTUAL_KEY, bool)>,
+    chat: Option<Chat>,
     origin: (i32, i32),
     /// Width of the black bar beside the game's picture.
     bar: i32,
@@ -157,6 +160,16 @@ struct Host {
     /// What the surface shows now, to skip frames that change nothing.
     drawn: Vec<egui::epaint::ClippedShape>,
     restart: bool,
+}
+
+/// One line on its way to the chat, by one press of a button.
+struct Chat {
+    line: String,
+    /// What the player had in the clipboard.
+    before: Option<String>,
+    step: u32,
+    /// How long the game has not been in front.
+    waited: u32,
 }
 
 /// Work that re-enters the window procedure and so must run unborrowed.
@@ -220,7 +233,7 @@ pub fn run() {
         }
         let ctx = egui::Context::default();
         ui::style(&ctx);
-        let host = Host {
+        let mut host = Host {
             hwnd,
             game: null_mut(),
             app,
@@ -234,6 +247,7 @@ pub fn run() {
             hotkeys: false,
             copying: None,
             release: vec![],
+            chat: None,
             origin: (0, 0),
             bar: 0,
             scale: 1.0,
@@ -243,6 +257,7 @@ pub fn run() {
             drawn: vec![],
             restart: false,
         };
+        host.follow_deals();
         HOST.with(|h| *h.borrow_mut() = Some(host));
         tray(hwnd, NIM_ADD);
         SetWinEventHook(
@@ -427,6 +442,16 @@ impl Host {
             WM_TIMER if w == TIMER_PAINT => {
                 unsafe { KillTimer(self.hwnd, TIMER_PAINT) };
                 self.repaint(after);
+            }
+            WM_TIMER if w == TIMER_CHAT => self.chat_step(),
+            WM_TIMER if w == TIMER_DEALS => {
+                let news = self.app.follow_deals();
+                if !self.visible && news && !self.app.deals.list.is_empty() {
+                    self.show_deals(after);
+                } else if self.visible && (news || self.app.small) {
+                    // The clock on the cards goes on.
+                    self.repaint(after);
+                }
             }
             WM_TRAY => match l as u32 {
                 WM_LBUTTONUP => self.toggle(true, after),
@@ -640,7 +665,7 @@ impl Host {
         }
         match Slot::ALL.get(id as usize) {
             Some(Slot::Price)
-                if self.visible && self.app.tab == Tab::Price && !self.over_item() =>
+                if self.panel() && self.app.tab == Tab::Price && !self.over_item() =>
             {
                 self.hide(after);
             }
@@ -702,7 +727,7 @@ impl Host {
     fn set_esc(&self) {
         unsafe {
             UnregisterHotKey(self.hwnd, HOTKEY_ESC);
-            if self.visible && self.hotkeys {
+            if self.panel() && self.hotkeys {
                 RegisterHotKey(self.hwnd, HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE));
             }
         }
@@ -776,6 +801,73 @@ impl Host {
         send_keys(&keys);
     }
 
+    /// Writes one line into the chat: opens it, pastes, sends. The player has
+    /// pressed a button for exactly this line; nothing else calls it.
+    fn say(&mut self, line: String, after: &mut Vec<After>) {
+        if self.chat.is_some() || self.copying.is_some() || self.game_rect().is_none() {
+            return;
+        }
+        let before = clipboard_text(self.hwnd);
+        set_clipboard(self.hwnd, &line);
+        self.chat = Some(Chat {
+            line,
+            before,
+            step: 0,
+            waited: 0,
+        });
+        if unsafe { GetForegroundWindow() } != self.game {
+            after.push(After::Focus(self.game));
+        }
+        unsafe { SetTimer(self.hwnd, TIMER_CHAT, 40, None) };
+    }
+
+    fn chat_step(&mut self) {
+        const V: VIRTUAL_KEY = 0x56;
+        let Some(c) = &mut self.chat else {
+            unsafe { KillTimer(self.hwnd, TIMER_CHAT) };
+            return;
+        };
+        let tap = |k| [(k, true), (k, false)];
+        let in_front = unsafe { GetForegroundWindow() } == self.game;
+        if c.step == 0 && !in_front && c.waited < 12 {
+            c.waited += 1;
+            return;
+        }
+        // Whatever else is in the clipboard by now must not get into the chat.
+        let ours = c.step > 1 || clipboard_text(self.hwnd).as_deref() == Some(&*c.line);
+        let mut keys = vec![];
+        match c.step {
+            // Ctrl goes up in any case, or the game believes it is held.
+            2 => keys.push((VK_CONTROL, false)),
+            _ if !in_front || !ours => c.step = 9,
+            0 => {
+                // Alt+Enter would switch the window mode.
+                let held = |k: &VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(*k)) < 0 };
+                let held = [VK_MENU, VK_SHIFT, VK_CONTROL].into_iter().filter(held);
+                keys.extend(held.map(|k| (k, false)));
+                keys.extend(tap(VK_RETURN));
+            }
+            1 => {
+                keys.push((VK_CONTROL, true));
+                keys.extend(tap(V));
+            }
+            3 => keys.extend(tap(VK_RETURN)),
+            _ => {}
+        }
+        c.step += 1;
+        send_keys(&keys);
+        // The game has taken the text by now.
+        if c.step > 6 {
+            unsafe { KillTimer(self.hwnd, TIMER_CHAT) };
+            let c = self.chat.take();
+            if let Some((before, line)) = c.and_then(|c| Some((c.before?, c.line)))
+                && clipboard_text(self.hwnd).as_deref() == Some(&*line)
+            {
+                set_clipboard(self.hwnd, &before);
+            }
+        }
+    }
+
     fn stop_copying(&mut self) {
         unsafe {
             KillTimer(self.hwnd, TIMER_COPY);
@@ -831,8 +923,13 @@ impl Host {
 
     // ------------------------------------------------------------ window
 
+    /// Everything is on the screen, not just the trade requests.
+    fn panel(&self) -> bool {
+        self.visible && !self.app.small
+    }
+
     fn toggle(&mut self, from_tray: bool, after: &mut Vec<After>) {
-        if self.visible {
+        if self.panel() {
             return self.hide(after);
         }
         // Until the first count there is nothing to see but the first steps.
@@ -855,22 +952,12 @@ impl Host {
                 unsafe { GetCursorPos(&mut p) };
                 (r, p.x > r.0 + r.2 / 2)
             }
-            None => unsafe {
-                let mut r: RECT = zeroed();
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0);
-                ((r.left, r.top, r.right - r.left, r.bottom - r.top), true)
-            },
+            None => (work_area(), true),
         };
         self.app.check_updates(false);
         let (x, y, w, h) = area;
-        let scale = (h as f32 / 1080.0).clamp(0.75, 3.0) * self.app.cfg.scale;
-        let (pw, ph) = ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32);
-        if self.surface.w != pw || self.surface.h != ph {
-            self.surface = Surface::new(pw, ph);
-            self.drawn.clear();
-        }
-        self.scale = scale;
-        if !self.visible {
+        let (scale, pw) = self.fit(h);
+        if !self.panel() {
             // Beside the inventory or the stash, never on top of the item.
             let side = (h as f32 * SIDE) as i32;
             let gap = (8.0 * scale) as i32;
@@ -887,8 +974,17 @@ impl Host {
             let kept = self.app.cfg.place.filter(|p| on_screen(*p, pw, scale));
             self.origin = kept.unwrap_or(beside);
         }
+        self.app.small = false;
+        self.appear(after);
+    }
+
+    fn appear(&mut self, after: &mut Vec<After>) {
         self.visible = true;
         self.set_esc();
+        // A visible window counts as dragged if it stands anywhere else.
+        let (x, y) = self.origin;
+        let only_move = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, 0, 0, only_move) };
         self.repaint(after);
         // The window may have to appear in a new place with the same content.
         self.present();
@@ -897,8 +993,56 @@ impl Host {
         }
     }
 
+    /// Makes the surface fit a game `h` pixels high. Returns the scale and the
+    /// width of the window.
+    fn fit(&mut self, h: i32) -> (f32, i32) {
+        let scale = (h as f32 / 1080.0).clamp(0.75, 3.0) * self.app.cfg.scale;
+        let (pw, ph) = ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32);
+        if self.surface.w != pw || self.surface.h != ph {
+            self.surface = Surface::new(pw, ph);
+            self.drawn.clear();
+        }
+        self.scale = scale;
+        (scale, pw)
+    }
+
+    /// The small window with trade requests. It comes by itself, so nothing
+    /// may be read from the screen for it.
+    fn show_deals(&mut self, after: &mut Vec<After>) {
+        let (x, y, w, h) = self.game_rect().unwrap_or_else(work_area);
+        let (scale, pw) = self.fit(h);
+        // Between the stash and the inventory, both may be open.
+        let middle = (x + (w - pw) / 2, y + h / 10);
+        let kept = self.app.cfg.deals_place;
+        let kept = kept.filter(|p| on_screen(*p, pw, scale));
+        self.origin = kept.unwrap_or(middle);
+        self.app.small = true;
+        self.events.clear();
+        self.let_go();
+        self.appear(after);
+    }
+
+    /// Looks into the log once a second while the player wants that.
+    fn follow_deals(&mut self) {
+        unsafe {
+            if self.app.cfg.deals {
+                SetTimer(self.hwnd, TIMER_DEALS, 1000, None);
+            } else {
+                KillTimer(self.hwnd, TIMER_DEALS);
+                self.app.deals.stop();
+            }
+        }
+    }
+
     fn hide(&mut self, after: &mut Vec<After>) {
         let had_focus = unsafe { GetForegroundWindow() } == self.hwnd;
+        if had_focus && self.game_rect().is_some() {
+            after.push(After::Focus(self.game));
+        }
+        if self.panel() && !self.restart && !self.app.deals.list.is_empty() {
+            return self.show_deals(after);
+        }
+        self.app.small = false;
         self.visible = false;
         self.tracking = false;
         self.soon = false;
@@ -908,9 +1052,6 @@ impl Host {
         unsafe {
             KillTimer(self.hwnd, TIMER_PAINT);
             ShowWindow(self.hwnd, SW_HIDE);
-        }
-        if had_focus && self.game_rect().is_some() {
-            after.push(After::Focus(self.game));
         }
     }
 
@@ -945,6 +1086,9 @@ impl Host {
             if !again || !self.visible {
                 break;
             }
+        }
+        if self.visible && self.app.small && self.app.deals.list.is_empty() {
+            return self.hide(after);
         }
         if self.visible {
             if dirty {
@@ -1040,7 +1184,11 @@ impl Host {
             self.origin.1 = monitor(&r).map_or(0, |m| at.1.max(m.top));
             self.present();
         }
-        self.app.cfg.place = Some(self.origin);
+        if self.app.small {
+            self.app.cfg.deals_place = Some(self.origin);
+        } else {
+            self.app.cfg.place = Some(self.origin);
+        }
         let _ = store::save("config.json", &self.app.cfg);
     }
 
@@ -1084,6 +1232,7 @@ impl Host {
                     open(&what);
                 }
                 Action::PickGuide => after.push(After::PickGuide),
+                Action::Say(line) => self.say(line, after),
                 Action::Apply => {
                     if let Err(e) = store::save("config.json", &self.app.cfg) {
                         self.app.note = Some(format!("Настройки не сохранились: {e}"));
@@ -1091,6 +1240,7 @@ impl Host {
                     if self.hotkeys {
                         self.set_hotkeys(true);
                     }
+                    self.follow_deals();
                 }
                 Action::Autostart(on) => {
                     set_autostart(on);
@@ -1112,6 +1262,13 @@ impl Host {
             self.origin = (r.left, r.top);
         }
     }
+}
+
+/// The screen without the taskbar.
+fn work_area() -> (i32, i32, i32, i32) {
+    let mut r: RECT = unsafe { zeroed() };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0) };
+    (r.left, r.top, r.right - r.left, r.bottom - r.top)
 }
 
 fn corner(hwnd: HWND) -> Option<(i32, i32)> {

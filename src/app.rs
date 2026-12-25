@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::config::{Config, Slot};
+use crate::deals::{Deals, Step};
 use crate::guide::{self, Changes, Shelf, State};
 use crate::http::Client;
 use crate::icons::{Icons, Loaded};
@@ -48,6 +49,8 @@ pub enum Action {
     Open(String),
     /// Let the player point at a guide file.
     PickGuide,
+    /// One line for the chat of the game, by one press of a button.
+    Say(String),
     /// Settings changed: save them and register the hotkeys again.
     Apply,
     Autostart(bool),
@@ -140,6 +143,9 @@ pub struct App {
     pub note: Option<String>,
     pub stash: Stash,
     pub session: Session,
+    pub deals: Deals,
+    /// Only the trade requests are on the screen, without the panel.
+    pub small: bool,
     pub diary: Diary,
     pub guide: Shelf,
     pub wardrobe: Wardrobe,
@@ -214,6 +220,8 @@ impl App {
             note: None,
             stash: stash.upgraded(),
             session: session.upgraded(),
+            deals: Deals::default(),
+            small: false,
             diary: store::load("maps.json").unwrap_or_default(),
             guide: Shelf::load(),
             wardrobe: Wardrobe::load(),
@@ -696,6 +704,20 @@ impl App {
             && self.diary.follow(self.session.map_runs())
         {
             self.save_diary();
+        }
+    }
+
+    /// Looks for trade requests, if the player agreed to that. True if there
+    /// is something to redraw.
+    pub fn follow_deals(&mut self) -> bool {
+        self.cfg.deals
+            && !self.cfg.game_dir.is_empty()
+            && self.deals.refresh(&self.cfg.game_dir, local_now())
+    }
+
+    pub fn deal_step(&mut self, id: u64, step: Step) {
+        if let Some(line) = self.deals.press(id, step) {
+            self.actions.push(Action::Say(line));
         }
     }
 
