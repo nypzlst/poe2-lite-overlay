@@ -125,6 +125,10 @@ fn main() {
         t: 0.0,
     };
     s.save(&mut app, "0-start");
+    app.cfg.tried = true;
+    app.cfg.read_log = true;
+    s.save(&mut app, "0a-steps");
+    app.cfg.read_log = false;
     wait(&mut app, "словари", |a| a.db.is_some());
     app.want_rates();
     wait(&mut app, "курсы", |a| !a.rates_busy);

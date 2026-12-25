@@ -17,6 +17,10 @@ const LEAD: f32 = 0.1;
 /// What follows the last digit looks too much like one more: the end of the
 /// number may have been missed. Icons behind it reach 0.59.
 const REST: f32 = 0.64;
+/// In windows lower than this the digits are only a few pixels wide and more
+/// likely to be missed; below the second height no number can be trusted.
+const SMALL: (usize, f32) = (1000, 0.5);
+pub const TINY: usize = 860;
 
 /// Centre of every slot and the trade id of the currency it holds.
 pub const SLOTS: [(i32, i32, &str); 37] = [
@@ -314,11 +318,13 @@ impl Reader {
             }
         }
         let (score, y, hits, rest) = best?;
+        let limit = if p.height < SMALL.0 { SMALL.1 } else { REST };
         Some(Number {
             count: hits.iter().fold(0, |n, h| n * 10 + u32::from(h.digit)),
             // No stack is numbered 07.
             sure: hits[0].digit != 0
-                && rest < REST
+                && p.height >= TINY
+                && rest < limit
                 && hits.iter().all(|h| h.score >= SURE && h.lead >= LEAD),
             score,
             start: (hits[0].x, y),

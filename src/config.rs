@@ -89,6 +89,10 @@ pub struct Config {
     pub game_dir: String,
     /// In exalted orbs: cheaper things are not worth the trouble of selling.
     pub junk: f64,
+    /// An item has been checked at least once.
+    pub tried: bool,
+    /// The first steps are not to be shown any more.
+    pub no_hints: bool,
     /// Waystone modifiers the player does not want to meet.
     pub dangers: Vec<Danger>,
     pub price: Hotkey,
@@ -111,6 +115,8 @@ impl Default for Config {
             read_log: false,
             game_dir: String::new(),
             junk: 5.0,
+            tried: false,
+            no_hints: false,
             dangers: vec![],
             price: Hotkey::new(CTRL, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),

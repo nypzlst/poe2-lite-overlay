@@ -351,6 +351,7 @@ fn price(ui: &mut Ui, app: &mut App) {
         ui.label("Наведи курсор на предмет в игре и нажми");
         ui.label(strong(app.cfg.price.label(), 20.0).color(GOLD));
         ui.add_space(6.0);
+        first_steps(ui, app);
         return;
     };
     item_card(ui, app, &c.item);
@@ -548,6 +549,79 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
         );
     }
     place
+}
+
+/// What there is to try, for somebody who has just started. Goes away when
+/// everything is done or when told to.
+fn first_steps(ui: &mut Ui, app: &mut App) {
+    if app.cfg.no_hints {
+        return;
+    }
+    let (price, count) = (app.cfg.price.label(), app.cfg.snapshot.label());
+    let steps = [
+        (
+            app.cfg.tried,
+            format!("Узнай цену: {price} на любой вещи"),
+            None,
+        ),
+        (
+            !app.stash.tabs.is_empty(),
+            format!("Посчитай стеш: открой вкладку с валютой и нажми {count}"),
+            None,
+        ),
+        (
+            app.guide.mine.is_some(),
+            "Выбери гайд, по которому играешь".into(),
+            Some(Tab::Guide),
+        ),
+        (
+            !app.wardrobe.worn.is_empty(),
+            format!("Покажи, что на тебе: {price} на надетой вещи и «Это на мне»"),
+            None,
+        ),
+        (
+            !app.cfg.dangers.is_empty(),
+            "Отметь свойства карт, которые не тянешь".into(),
+            Some(Tab::Maps),
+        ),
+        (
+            app.cfg.read_log,
+            "Включи статистику сессии".into(),
+            Some(Tab::Session),
+        ),
+    ];
+    if steps.iter().all(|s| s.0) {
+        return;
+    }
+    ui.separator();
+    ui.label(strong("Первые шаги", 16.0));
+    if !app.cfg.tried {
+        ui.label(small(
+            "Игра должна идти в окне без рамки: поверх полного экрана программу не видно.",
+        ));
+    }
+    for (mut done, text, tab) in steps {
+        ui.horizontal(|ui| {
+            ui.add_enabled(false, egui::Checkbox::without_text(&mut done));
+            ui.with_layout(rtl(), |ui| {
+                if let Some(t) = tab.filter(|_| !done)
+                    && ui.button(RichText::new("Открыть").size(13.0)).clicked()
+                {
+                    app.tab = t;
+                }
+                ui.with_layout(ltr(), |ui| {
+                    let color = if done { DIM } else { TEXT };
+                    let text = RichText::new(text).size(13.0).color(color);
+                    ui.add(Label::new(text).wrap());
+                });
+            });
+        });
+    }
+    ui.add_space(2.0);
+    if ui.button(small("Больше не показывать")).clicked() {
+        app.cfg.no_hints = true;
+        app.actions.push(Action::Apply);
+    }
 }
 
 fn add_button(ui: &mut Ui, added: bool) -> bool {

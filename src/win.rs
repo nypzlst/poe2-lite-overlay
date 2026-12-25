@@ -64,6 +64,8 @@ const MAX_CLIP: usize = 64 * 1024;
 
 /// Side panels of the game are this wide relative to the window height.
 const SIDE: f32 = 0.617;
+/// The game draws nothing wider than 21:9 and leaves the rest black.
+const WIDEST: f32 = 43.0 / 18.0;
 
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
@@ -144,6 +146,8 @@ struct Host {
     /// Keys we still have to let go of.
     release: Vec<(VIRTUAL_KEY, bool)>,
     origin: (i32, i32),
+    /// Width of the black bar beside the game's picture.
+    bar: i32,
     scale: f32,
     cursor: egui::CursorIcon,
     tracking: bool,
@@ -208,6 +212,10 @@ pub fn run() {
         app.autostart = autostart();
         app.guide.folders = folders();
         app.check_updates(false);
+        let first_run = app.first_run;
+        if first_run {
+            let _ = store::save("config.json", &app.cfg);
+        }
         let ctx = egui::Context::default();
         ui::style(&ctx);
         let host = Host {
@@ -225,6 +233,7 @@ pub fn run() {
             copying: None,
             release: vec![],
             origin: (0, 0),
+            bar: 0,
             scale: 1.0,
             cursor: egui::CursorIcon::Default,
             tracking: false,
@@ -244,6 +253,10 @@ pub fn run() {
             WINEVENT_OUTOFCONTEXT,
         );
         PostMessageW(hwnd, WM_FOREGROUND, 0, 0);
+        // The tray icon alone is easy to miss the first time.
+        if first_run {
+            PostMessageW(hwnd, WM_TRAY, 0, WM_LBUTTONUP as isize);
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -696,6 +709,21 @@ impl Host {
         }
     }
 
+    /// The game's picture inside its window, without black bars.
+    fn view(&mut self) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, h) = self.game_rect()?;
+        let spare = (w as f32 - h as f32 * WIDEST) / 2.0;
+        if spare < h as f32 * 0.02 {
+            return Some((x, y, w, h));
+        }
+        // The panel itself may have been moved onto the bar.
+        if !self.visible || self.origin.0 > x + w / 3 {
+            let rows: Vec<_> = (1..8).map(|i| grab(x, y + h * i / 8, w / 3, 1)).collect();
+            self.bar = black_bar(&rows, spare, h as f32 * 0.1);
+        }
+        Some((x + self.bar, y, w - 2 * self.bar, h))
+    }
+
     /// Asks the game to copy the item under the cursor: one key press by the
     /// player, one Ctrl+C sent, one clipboard read.
     ///
@@ -741,7 +769,11 @@ impl Host {
             None => {
                 self.app.check = None;
                 self.app.tab = Tab::Price;
-                self.app.note = Some("В буфере не предмет. Русский язык в игре включён?".into());
+                self.app.note = Some(
+                    "Не вижу предмета. Наведи курсор на вещь и нажми ещё раз. Язык игры должен \
+                     быть русский или английский."
+                        .into(),
+                );
             }
         }
         self.after_app(after);
@@ -750,7 +782,7 @@ impl Host {
 
     /// One screenshot of the stash side of the game per key press.
     fn snapshot(&mut self, after: &mut Vec<After>) {
-        let Some((x, y, _, h)) = self.game_rect() else {
+        let Some((x, y, _, h)) = self.view() else {
             return;
         };
         let w = (h as f32 * SIDE) as i32;
@@ -780,7 +812,9 @@ impl Host {
         if self.visible {
             return self.hide(after);
         }
-        if self.app.tab == Tab::Price && self.app.check.is_none() {
+        // Until the first count there is nothing to see but the first steps.
+        let counted = !self.app.stash.tabs.is_empty();
+        if self.app.tab == Tab::Price && self.app.check.is_none() && counted {
             self.app.tab = Tab::Stash;
         }
         self.app.note = None;
@@ -792,7 +826,7 @@ impl Host {
     }
 
     fn show(&mut self, after: &mut Vec<After>) {
-        let (area, right_side) = match self.game_rect() {
+        let (area, right_side) = match self.view() {
             Some(r) => {
                 let mut p: POINT = unsafe { zeroed() };
                 unsafe { GetCursorPos(&mut p) };
@@ -1074,6 +1108,19 @@ unsafe fn set_activatable(hwnd: HWND, on: bool) {
     }
 }
 
+/// How many pixels every row begins with that are black. Without bars, or in
+/// a dark place, it is nothing like the `expected` number.
+fn black_bar(rows: &[Vec<u32>], expected: f32, slack: f32) -> i32 {
+    let black = |c: &&u32| c.to_be_bytes()[1..].iter().all(|v| *v <= 2);
+    let one = |r: &Vec<u32>| r.iter().take_while(black).count();
+    let n = rows.iter().map(one).min().unwrap_or(0) as i32;
+    if (n as f32 - expected).abs() < slack {
+        n
+    } else {
+        0
+    }
+}
+
 /// Copies a screen rectangle as `0xAARRGGBB` rows.
 fn grab(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
     let mut s = Surface::new(w, h);
@@ -1272,5 +1319,25 @@ fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
             }
         }
         Shell_NotifyIconW(what, &d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_bars_are_told_from_dark_places() {
+        let row = |n: usize| {
+            let mut r = vec![0xff00_0000; 1700];
+            r[n..].fill(0xff30_2820);
+            r
+        };
+        // 5120x1440 leaves 840 px on each side of 3440.
+        let bar = |rows: &[Vec<u32>]| black_bar(rows, 840.0, 144.0);
+        assert_eq!(bar(&[row(840), row(1100), row(840)]), 840);
+        assert_eq!(bar(&[row(840), row(0)]), 0);
+        assert_eq!(bar(&[row(1700), row(1700)]), 0);
+        assert_eq!(bar(&[]), 0);
     }
 }

@@ -27,7 +27,7 @@ use crate::store;
 use crate::tabs::{self, Kind};
 use crate::trade::{self, Error, Found, Trade};
 use crate::update;
-use crate::vision::{Number, Picture, Reader};
+use crate::vision::{self, Number, Picture, Reader};
 use crate::wear::{self, Advice, Shown, Wardrobe};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +124,8 @@ pub struct Check {
 }
 
 pub struct App {
+    /// Nothing was kept from an earlier start.
+    pub first_run: bool,
     pub cfg: Config,
     pub tab: Tab,
     pub db: Option<Arc<Db>>,
@@ -189,12 +191,15 @@ impl App {
                 wake();
             })
         };
-        let cfg: Config = store::load("config.json").unwrap_or_default();
+        let kept: Option<Config> = store::load("config.json");
+        let first_run = kept.is_none();
+        let cfg = kept.unwrap_or_default();
         let rates: Rates = store::load("rates.json").unwrap_or_default();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
         let _ = jobs.send(Job::Dictionaries(cfg.lang));
         Self {
+            first_run,
             cfg,
             tab: Tab::Price,
             db: None,
@@ -439,6 +444,10 @@ impl App {
             self.note = Some("Загружаю курсы…".into());
             return;
         }
+        if !self.cfg.tried {
+            self.cfg.tried = true;
+            let _ = store::save("config.json", &self.cfg);
+        }
         self.next_id += 1;
         // Waystones are looked through by the dozen, mostly for their
         // modifiers: that must not eat up the site's limit of searches.
@@ -590,7 +599,7 @@ impl App {
         };
         let ready = self.book.is_some();
         if ready {
-            self.report(&got);
+            self.report(&got, p.height < vision::TINY);
             if got.strangers > 0 {
                 let _ = store::save_picture("last-shot.bmp", &p);
             }
@@ -634,7 +643,7 @@ impl App {
         self.stash_changed();
     }
 
-    fn report(&mut self, got: &tabs::Found) {
+    fn report(&mut self, got: &tabs::Found, tiny: bool) {
         let doubtful = got.stacks.iter().filter(|s| !s.sure).count();
         let cells: u32 = got.stacks.iter().map(|s| s.cells).sum();
         let mut note = match cells {
@@ -646,6 +655,9 @@ impl App {
         }
         if got.strangers > 0 {
             note += &format!(". Не узнал стопок: {}, в сумму они не вошли", got.strangers);
+        }
+        if tiny {
+            note += ". Окно игры маленькое, поэтому перепроверь все числа";
         }
         self.note = Some(note);
     }
