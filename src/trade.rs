@@ -303,14 +303,14 @@ fn listing(v: &Value) -> Option<Listing> {
     Some(Listing {
         amount: l["price"]["amount"].as_f64()?,
         currency: l["price"]["currency"].as_str()?.to_owned(),
-        listed: l["indexed"].as_str().and_then(parse_time).unwrap_or(0),
+        listed: l["indexed"].as_str().and_then(seconds).unwrap_or(0),
         seller: l["account"]["name"].as_str().unwrap_or_default().to_owned(),
         title,
     })
 }
 
-/// `2026-12-20T05:34:33Z` -> unix seconds.
-fn parse_time(s: &str) -> Option<u64> {
+/// `2026-12-20T05:34:33Z` or `2026/12/20 05:34:33` -> seconds since 1970.
+pub fn seconds(s: &str) -> Option<u64> {
     let n: Vec<i64> = s
         .split(|c: char| !c.is_ascii_digit())
         .filter(|p| !p.is_empty())
@@ -373,9 +373,9 @@ mod tests {
 
     #[test]
     fn time() {
-        assert_eq!(parse_time("1970-01-02T00:00:01Z"), Some(86_401));
-        assert_eq!(parse_time("2026-12-20T05:34:33Z"), Some(1_797_744_873));
-        assert_eq!(parse_time("мусор"), None);
+        assert_eq!(seconds("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(seconds("2026-12-20T05:34:33Z"), Some(1_797_744_873));
+        assert_eq!(seconds("мусор"), None);
     }
 
     #[test]

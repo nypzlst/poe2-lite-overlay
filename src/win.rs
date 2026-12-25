@@ -22,7 +22,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -568,6 +571,7 @@ impl Host {
                 UnregisterHotKey(self.hwnd, id);
             }
             self.hotkeys = on;
+            self.set_esc();
             if !on {
                 return;
             }
@@ -630,19 +634,47 @@ impl Host {
             let n = GetWindowTextW(fg, buf.as_mut_ptr(), buf.len() as i32) as usize;
             if String::from_utf16_lossy(&buf[..n]) == GAME {
                 self.game = fg;
+                self.find_game_folder();
                 if !self.hotkeys {
                     self.set_hotkeys(true);
                 }
-            } else if fg != self.hwnd {
-                if self.hotkeys {
-                    self.set_hotkeys(false);
-                }
-                if self.visible {
-                    self.hide_without_focus();
-                }
+            } else if fg == self.hwnd {
+                return;
+            } else if self.hotkeys {
+                self.set_hotkeys(false);
             }
         }
-        let _ = after;
+        self.let_go();
+        self.repaint(after);
+    }
+
+    /// The panel stays open when the player goes to another window, but it
+    /// must not keep typing for itself: a repaint would call the focus back.
+    fn let_go(&mut self) {
+        self.app.rebinding = None;
+        self.ctx.memory_mut(egui::Memory::stop_text_input);
+        unsafe { set_activatable(self.hwnd, false) };
+    }
+
+    /// Esc closes the panel over the game; other programs need their own Esc.
+    fn set_esc(&self) {
+        unsafe {
+            UnregisterHotKey(self.hwnd, HOTKEY_ESC);
+            if self.visible && self.hotkeys {
+                RegisterHotKey(self.hwnd, HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE));
+            }
+        }
+    }
+
+    /// The log lies beside the game. Only the program's path is asked for.
+    fn find_game_folder(&mut self) {
+        let Some(dir) = program_folder(self.game) else {
+            return;
+        };
+        if dir != self.app.cfg.game_dir {
+            self.app.cfg.game_dir = dir;
+            let _ = store::save("config.json", &self.app.cfg);
+        }
     }
 
     fn game_rect(&self) -> Option<(i32, i32, i32, i32)> {
@@ -790,9 +822,7 @@ impl Host {
             );
         }
         self.visible = true;
-        unsafe {
-            RegisterHotKey(self.hwnd, HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE));
-        }
+        self.set_esc();
         self.repaint(after);
         // The window may have to appear in a new place with the same content.
         self.present();
@@ -801,23 +831,18 @@ impl Host {
         }
     }
 
-    fn hide_without_focus(&mut self) {
+    fn hide(&mut self, after: &mut Vec<After>) {
+        let had_focus = unsafe { GetForegroundWindow() } == self.hwnd;
         self.visible = false;
-        self.app.rebinding = None;
         self.tracking = false;
         self.soon = false;
         self.events.clear();
+        self.let_go();
+        self.set_esc();
         unsafe {
-            UnregisterHotKey(self.hwnd, HOTKEY_ESC);
             KillTimer(self.hwnd, TIMER_PAINT);
             ShowWindow(self.hwnd, SW_HIDE);
-            set_activatable(self.hwnd, false);
         }
-    }
-
-    fn hide(&mut self, after: &mut Vec<After>) {
-        let had_focus = unsafe { GetForegroundWindow() } == self.hwnd;
-        self.hide_without_focus();
         if had_focus && self.game_rect().is_some() {
             after.push(After::Focus(self.game));
         }
@@ -988,6 +1013,24 @@ impl Host {
             self.origin = (r.left, r.top);
         }
     }
+}
+
+fn program_folder(hwnd: HWND) -> Option<String> {
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    let ok = unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
+        CloseHandle(p);
+        ok != 0
+    };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    ok.then(|| Some(path.rsplit_once('\\')?.0.to_owned()))?
 }
 
 /// Virtual key and whether it goes down.

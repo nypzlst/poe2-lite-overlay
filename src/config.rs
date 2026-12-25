@@ -79,6 +79,9 @@ pub struct Config {
     pub scale: f32,
     pub account: String,
     pub auto_update: bool,
+    /// The player allowed reading the game's own log.
+    pub read_log: bool,
+    pub game_dir: String,
     pub price: Hotkey,
     pub snapshot: Hotkey,
     pub add: Hotkey,
@@ -95,6 +98,8 @@ impl Default for Config {
             scale: 1.0,
             account: String::new(),
             auto_update: true,
+            read_log: false,
+            game_dir: String::new(),
             price: Hotkey::new(CTRL, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),
             add: Hotkey::new(CTRL | ALT, b'A'),

@@ -6,6 +6,7 @@ pub mod item;
 pub mod ninja;
 pub mod query;
 pub mod raster;
+pub mod session;
 pub mod stash;
 pub mod statdb;
 pub mod store;

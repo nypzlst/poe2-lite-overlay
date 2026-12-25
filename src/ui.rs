@@ -14,6 +14,7 @@ use crate::icons::Icons;
 use crate::item::{Item, Rarity};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
+use crate::session::{Income, Stats, local};
 use crate::stash::Price;
 use crate::statdb::{Db, Kind};
 use crate::trade::{self, now};
@@ -261,6 +262,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                 match app.tab {
                     Tab::Price => price(ui, app),
                     Tab::Stash => stash(ui, app),
+                    Tab::Session => session(ui, app),
                     Tab::Rates => rates(ui, app),
                     Tab::Settings => settings(ui, app),
                 }
@@ -290,6 +292,7 @@ fn header(ui: &mut Ui, app: &mut App) {
         for (t, name) in [
             (Tab::Price, "Цена"),
             (Tab::Stash, "Стеш"),
+            (Tab::Session, "Сессия"),
             (Tab::Rates, "Курсы"),
             (Tab::Settings, "Настройки"),
         ] {
@@ -306,7 +309,7 @@ fn header(ui: &mut Ui, app: &mut App) {
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 app.tab = t;
                 app.note = None;
-                if matches!(t, Tab::Stash | Tab::Rates) {
+                if matches!(t, Tab::Stash | Tab::Session | Tab::Rates) {
                     app.want_rates();
                 }
             }
@@ -958,6 +961,207 @@ fn lots(ui: &mut Ui, app: &mut App) {
     }
 }
 
+// ---------------------------------------------------------------- session
+
+const LOG_USE: &str = "Программа берёт из журнала игры (logs\\Client.txt) карты, время, уровни и \
+смерти. Чат пропускается. Журнал читается, только когда открыта вкладка «Сессия» или считается \
+стеш, и никуда не отправляется.";
+
+/// `5:45`, or `1 ч 12 мин` when seconds no longer matter.
+fn span(s: u64) -> String {
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{} ч {} мин", s / 3600, s % 3600 / 60)
+    }
+}
+
+fn clock(local: u64) -> String {
+    format!("{}:{:02}", local / 3600 % 24, local / 60 % 60)
+}
+
+fn signed(ex: f64, rates: &Rates) -> String {
+    let sign = if ex > 0.0 { "+" } else { "" };
+    sign.to_owned() + &money(ex, rates)
+}
+
+fn session(ui: &mut Ui, app: &mut App) {
+    if !app.cfg.read_log {
+        ui.label("Карты, время, уровни и доход за сегодняшнюю игру.");
+        ui.label(small(LOG_USE));
+        if ui.button("Включить").clicked() {
+            app.cfg.read_log = true;
+            app.actions.push(Action::Apply);
+        }
+        return;
+    }
+    app.refresh_session();
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(10));
+    let stats = app.session.stats();
+    ScrollArea::vertical()
+        .id_salt("session")
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            income(ui, app);
+            ui.add_space(4.0);
+            match &stats {
+                Some(s) => session_stats(ui, s),
+                None if app.cfg.game_dir.is_empty() => {
+                    ui.label("Переключись в игру, чтобы программа нашла её папку.");
+                }
+                None => {
+                    ui.label("В журнале игры пока пусто.");
+                }
+            }
+            if let Some(e) = &app.session.error {
+                let t = format!("Журнал игры не читается: {e}");
+                ui.label(RichText::new(t).size(12.0).color(BAD));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Начать заново").clicked() {
+                    app.session.start_over();
+                    app.save_session();
+                }
+                if let Some(s) = &stats {
+                    ui.label(small(format!("Сессия с {}", clock(s.start))));
+                }
+            });
+        });
+}
+
+fn income(ui: &mut Ui, app: &App) {
+    let key = app.cfg.snapshot.label();
+    let Some(i) = app.session.income(app.stash.shot.as_ref(), &app.rates) else {
+        section(ui, "Доход", None);
+        ui.label(small(match &app.session.base {
+            Some(b) => format!(
+                "Первый подсчёт в {}. Нажми {key} на валютной вкладке ещё раз, когда поиграешь.",
+                clock(local(b.time))
+            ),
+            None => format!("Нажми {key} на валютной вкладке сейчас и ещё раз, когда поиграешь."),
+        }));
+        return;
+    };
+    let color = if i.exalted < 0.0 { BAD } else { GOLD };
+    ui.horizontal(|ui| {
+        icon(ui, app.art(), unit(i.exalted, &app.rates), 32.0);
+        ui.label(strong(signed(i.exalted, &app.rates), 28.0).color(color));
+        if let Some(h) = i.per_hour() {
+            ui.label(strong(format!("{} в час", signed(h, &app.rates)), 15.0));
+        }
+    });
+    ui.label(small(format!(
+        "По валютной вкладке за {}. Обновить: {key}.",
+        span(i.seconds)
+    )));
+    changes(ui, app, &i);
+}
+
+fn changes(ui: &mut Ui, app: &App, i: &Income) {
+    const SHOW: usize = 6;
+    for (id, n, worth) in i.parts.iter().take(SHOW) {
+        row(ui, 20.0, rtl(), |ui| {
+            cell(ui, 84.0, small(signed(*worth, &app.rates)));
+            let color = if *n > 0 { GOOD } else { BAD };
+            let count = RichText::new(format!("{n:+}")).size(13.0).color(color);
+            cell(ui, 44.0, count);
+            ui.with_layout(ltr(), |ui| {
+                icon(ui, app.art(), id, 18.0);
+                let name = app.db.as_deref().and_then(|d| d.currency_name(id));
+                ui.add(Label::new(RichText::new(name.unwrap_or(id)).size(13.0)).truncate());
+            });
+        });
+    }
+    if i.parts.len() > SHOW {
+        ui.label(small(format!("и ещё {}", i.parts.len() - SHOW)));
+    }
+}
+
+fn session_stats(ui: &mut Ui, s: &Stats) {
+    let time = |t: Option<u64>| t.map_or("—".into(), span);
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.columns(4, |c| {
+                for (ui, (name, value)) in c.iter_mut().zip([
+                    ("В игре", span(s.total)),
+                    ("Карт", s.finished().to_string()),
+                    ("В среднем", time(s.average())),
+                    ("Быстрейшая", time(s.fastest())),
+                ]) {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(small(name));
+                    ui.add(Label::new(strong(value, 15.0)).truncate());
+                }
+            });
+            time_bar(ui, s);
+        });
+    for l in &s.levels {
+        ui.horizontal(|ui| {
+            ui.label(strong(format!("Уровень {} → {}", l.from, l.to), 14.0).color(GOOD));
+            ui.label(small(format!("{}, последний в {}", l.name, clock(l.at))));
+        });
+    }
+    if s.deaths > 0 {
+        ui.label(format!("Смертей: {}", s.deaths));
+    }
+    if s.runs.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    section(ui, "Карты", None);
+    for r in s.runs.iter().rev() {
+        row(ui, 20.0, rtl(), |ui| {
+            let color = if r.now { GOLD } else { TEXT };
+            cell(
+                ui,
+                84.0,
+                RichText::new(span(r.time)).size(13.0).color(color),
+            );
+            cell(ui, 44.0, small(format!("ур. {}", r.level)));
+            ui.with_layout(ltr(), |ui| {
+                ui.add_sized(vec2(36.0, 18.0), Label::new(small(clock(r.from))));
+                let name = RichText::new(&r.name).size(13.0).color(color);
+                ui.add(Label::new(name).truncate());
+            });
+        });
+    }
+}
+
+/// Where the time went: maps, town, everything else.
+fn time_bar(ui: &mut Ui, s: &Stats) {
+    let blue = Color32::from_rgb(110, 140, 170);
+    let grey = Color32::from_rgb(92, 84, 72);
+    let parts = [
+        ("карты", s.maps, GOLD),
+        ("убежище и города", s.safe, grey),
+        ("другое", s.other, blue),
+    ];
+    let all = (s.maps + s.safe + s.other).max(1) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let mut x = rect.left();
+    for (_, t, color) in parts {
+        let w = rect.width() * t as f32 / all;
+        let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, rect.height()));
+        ui.painter().rect_filled(r, CornerRadius::ZERO, color);
+        x += w;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (name, t, color) in parts.into_iter().filter(|p| p.1 > 0) {
+            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+            ui.painter().rect_filled(dot, CornerRadius::same(2), color);
+            ui.label(small(format!("{name} {}", span(t))));
+            ui.add_space(5.0);
+        }
+    });
+}
+
 // ---------------------------------------------------------------- rates
 
 fn rates(ui: &mut Ui, app: &mut App) {
@@ -1077,6 +1281,10 @@ fn settings(ui: &mut Ui, app: &mut App) {
             }
             apply |= ui
                 .checkbox(&mut app.cfg.auto_update, "Обновлять автоматически")
+                .changed();
+            apply |= ui
+                .checkbox(&mut app.cfg.read_log, "Читать журнал игры для статистики")
+                .on_hover_text(LOG_USE)
                 .changed();
             ui.add_space(6.0);
             section(ui, "Клавиши", None);

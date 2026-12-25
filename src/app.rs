@@ -14,6 +14,7 @@ use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
 use crate::ninja::Rates;
 use crate::query::Search;
+use crate::session::Session;
 use crate::stash::{Kept, Price, Shot, Stash};
 use crate::statdb::Db;
 use crate::store;
@@ -25,6 +26,7 @@ use crate::vision::{Picture, Reader, Reading};
 pub enum Tab {
     Price,
     Stash,
+    Session,
     Rates,
     Settings,
 }
@@ -117,6 +119,7 @@ pub struct App {
     pub check: Option<Check>,
     pub note: Option<String>,
     pub stash: Stash,
+    pub session: Session,
     pub icons: Icons,
     pub update: Update,
     update_time: Option<Instant>,
@@ -170,6 +173,7 @@ impl App {
             check: None,
             note: None,
             stash,
+            session: store::load("session.json").unwrap_or_default(),
             icons,
             update: Update::Unknown,
             update_time: None,
@@ -271,6 +275,9 @@ impl App {
         if !self.stash.league.is_empty() && self.stash.league != self.cfg.league {
             let _ = store::save(&stash_file(&self.stash.league), &self.stash);
             self.stash = store::load(&stash_file(&self.cfg.league)).unwrap_or_default();
+        }
+        if self.stash.league != self.cfg.league {
+            self.session.base = None;
         }
         self.stash.league.clone_from(&self.cfg.league);
         self.actions.push(Action::Apply);
@@ -449,10 +456,13 @@ impl App {
             n => format!("Посчитано стопок: {}, проверь выделенные: {n}", got.len()),
         });
         let counts = got.iter().map(|r| (r.id.to_owned(), r.count)).collect();
-        self.stash.shot = Some(Shot {
+        let shot = Shot {
             time: trade::now(),
             counts,
-        });
+        };
+        self.refresh_session();
+        self.session.counted(&shot);
+        self.stash.shot = Some(shot);
         self.readings = got;
         self.stash_changed();
     }
@@ -472,7 +482,22 @@ impl App {
         r.sure = true;
     }
 
+    /// Reads the game's log, if the player agreed to that.
+    pub fn refresh_session(&mut self) {
+        if self.cfg.read_log && !self.cfg.game_dir.is_empty() {
+            self.session.refresh(&self.cfg.game_dir);
+        }
+    }
+
+    pub fn save_session(&self) {
+        let _ = store::save("session.json", &self.session);
+    }
+
     pub fn stash_changed(&mut self) {
+        if let Some(s) = &self.stash.shot {
+            self.session.corrected(s);
+            self.save_session();
+        }
         self.stash.league.clone_from(&self.cfg.league);
         self.stash.note(&(self.today)(), &self.rates);
         let _ = store::save("stash.json", &self.stash);

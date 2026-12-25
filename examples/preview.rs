@@ -83,6 +83,26 @@ fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
+/// A made-up evening in the format of the game's log.
+const LOG: &str = r#"2026/12/25 18:02:00 ***** LOG FILE OPENING *****
+2026/12/25 18:02:40 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+2026/12/25 18:02:41 1 a [INFO Client 2] [SCENE] Set Source [Снесённое убежище]
+2026/12/25 18:09:10 1 a [DEBUG Client 2] Generating level 75 area "MapMesa" with seed 11
+2026/12/25 18:09:11 1 a [INFO Client 2] [SCENE] Set Source [Плоскогорье]
+2026/12/25 18:13:20 1 a [INFO Client 2] : Герой (Хрономант) достигает 80 уровня
+2026/12/25 18:15:02 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+2026/12/25 18:17:30 1 a [DEBUG Client 2] Generating level 76 area "MapHive" with seed 12
+2026/12/25 18:17:31 1 a [INFO Client 2] [SCENE] Set Source [Улей]
+2026/12/25 18:20:05 1 a [INFO Client 2] : Герой был повержен.
+2026/12/25 18:22:41 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+2026/12/25 18:25:00 1 a [DEBUG Client 2] Generating level 72 area "Sanctum_1_Foyer_1" with seed 13
+2026/12/25 18:41:00 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+2026/12/25 18:43:10 1 a [DEBUG Client 2] Generating level 75 area "MapRustbowl" with seed 14
+2026/12/25 18:43:11 1 a [INFO Client 2] [SCENE] Set Source [Ржавая чаша]
+2026/12/25 18:47:04 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+2026/12/25 19:14:30 1 a [INFO Client 2] Closing game gracefully
+"#;
+
 fn main() {
     let dir = std::env::args().nth(1).expect("output folder");
     let mut app = App::new(|| "2026-12-25".into(), || {});
@@ -139,6 +159,7 @@ fn main() {
     }
     app.stash.history.extend(last);
     s.save(&mut app, "5-stash");
+    session(&mut s, &mut app);
     app.tab = Tab::Rates;
     s.save(&mut app, "6-rates");
     app.tab = Tab::Settings;
@@ -148,4 +169,38 @@ fn main() {
     s.save(&mut app, "8-update");
     app.update = Update::Failed("нет соединения с сервером".into());
     s.save(&mut app, "9-update-failed");
+}
+
+/// With `GAME_DIR` set the last picture uses the real log.
+fn session(s: &mut Shot, app: &mut App) {
+    app.tab = Tab::Session;
+    app.cfg.read_log = false;
+    s.save(app, "5a-session-off");
+    app.cfg.read_log = true;
+    let game = format!("{}/game", s.dir);
+    std::fs::create_dir_all(format!("{game}/logs")).unwrap();
+    std::fs::write(format!("{game}/logs/Client.txt"), LOG).unwrap();
+    app.cfg.game_dir = game;
+    app.session.base.clone_from(&app.stash.shot);
+    s.save(app, "5b-session-first");
+    if let Some(b) = &mut app.session.base {
+        b.time -= 72 * 60;
+        for (i, (_, n)) in b.counts.iter_mut().enumerate() {
+            *n = if i % 5 == 2 {
+                *n + 2
+            } else {
+                *n - (*n).min(i as u32 % 4)
+            };
+        }
+    }
+    s.save(app, "5c-session");
+    if let Ok(dir) = std::env::var("GAME_DIR") {
+        app.cfg.game_dir = dir;
+        // The log is read at most once in five seconds.
+        std::thread::sleep(Duration::from_secs(5));
+        let start = Instant::now();
+        app.refresh_session();
+        println!("журнал прочитан за {:?}", start.elapsed());
+        s.save(app, "5d-session-real");
+    }
 }

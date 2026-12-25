@@ -1,0 +1,613 @@
+//! What happened since the player sat down: maps, time, levels and income.
+//!
+//! Maps and levels come from the log the game itself writes. It is read only
+//! with the player's consent, only while the tab is open, and only system
+//! lines are looked at: chat is skipped and nothing is stored or sent.
+//!
+//! Times are local seconds, the way the log has them.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+use crate::ninja::Rates;
+use crate::stash::Shot;
+use crate::trade::{self, seconds};
+
+/// A restart after a crash continues the session, a longer break ends it.
+const BREAK: u64 = 30 * 60;
+/// Enough for dozens of hours of play; the file itself never stops growing.
+const TAIL: u64 = 8 * 1024 * 1024;
+/// Shorter visits are misclicks and boss doors, not map runs.
+const SHORT: u64 = 60;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Visit {
+    id: String,
+    name: String,
+    level: u32,
+    seed: String,
+    from: u64,
+    /// `None` while the player is still there.
+    to: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Map,
+    Safe,
+    Other,
+}
+
+fn place(id: &str) -> Place {
+    if id.starts_with("Map") {
+        Place::Map
+    } else if id.starts_with("Hideout") || id.to_ascii_lowercase().ends_with("town") {
+        Place::Safe
+    } else {
+        Place::Other
+    }
+}
+
+/// Everything the log says about the current session.
+#[derive(Default)]
+struct Log {
+    start: Option<u64>,
+    /// Timestamp of the latest line, parsed only when needed.
+    last: String,
+    closed: bool,
+    visits: Vec<Visit>,
+    levels: Vec<(u64, String, u32)>,
+    deaths: Vec<(u64, String)>,
+    /// The game announces everyone who comes and goes, except the player.
+    others: HashSet<String>,
+}
+
+impl Log {
+    fn line(&mut self, line: &str) {
+        let Some(stamp) = line.get(..19).filter(|s| stamped(s)) else {
+            return;
+        };
+        if line.contains("LOG FILE OPENING") {
+            self.opened(stamp);
+        }
+        stamp.clone_into(&mut self.last);
+        if self.start.is_none() {
+            self.start = seconds(stamp);
+        }
+        let Some((_, rest)) = line.split_once("] ") else {
+            return;
+        };
+        if let Some(text) = rest.strip_prefix(": ") {
+            self.announced(stamp, text);
+        } else if let Some(r) = rest.strip_prefix("Generating level ") {
+            self.entered(stamp, r);
+        } else if let Some(name) = rest.strip_prefix("[SCENE] Set Source [") {
+            // The map's name comes right after it is generated.
+            if let Some(v) = self.visits.last_mut()
+                && v.name.is_empty()
+                && !name.starts_with('(')
+            {
+                v.name = name.trim_end().trim_end_matches(']').to_owned();
+            }
+        } else if rest.starts_with("Closing game") {
+            self.closed = true;
+        }
+    }
+
+    fn opened(&mut self, stamp: &str) {
+        let (now, last) = (seconds(stamp), seconds(&self.last));
+        self.leave(last);
+        self.closed = false;
+        if let (Some(now), Some(last)) = (now, last)
+            && now.saturating_sub(last) > BREAK
+        {
+            self.start = Some(now);
+            self.visits.clear();
+            self.levels.clear();
+            self.deaths.clear();
+        }
+    }
+
+    fn leave(&mut self, at: Option<u64>) {
+        if let Some(v) = self.visits.last_mut()
+            && v.to.is_none()
+        {
+            v.to = Some(at.unwrap_or(v.from).max(v.from));
+        }
+    }
+
+    /// `75 area "MapDeserted" with seed 3639587797`
+    fn entered(&mut self, stamp: &str, text: &str) {
+        let mut quoted = text.split('"');
+        let (Some(level), Some(id), Some(seed)) = (quoted.next(), quoted.next(), quoted.next())
+        else {
+            return;
+        };
+        let level = level.split(' ').next().and_then(|l| l.parse().ok());
+        let (Some(level), Some(from)) = (level, seconds(stamp)) else {
+            return;
+        };
+        self.leave(Some(from));
+        self.visits.push(Visit {
+            id: id.to_owned(),
+            name: String::new(),
+            level,
+            seed: seed.rsplit(' ').next().unwrap_or_default().to_owned(),
+            from,
+            to: None,
+        });
+    }
+
+    fn announced(&mut self, stamp: &str, text: &str) {
+        let Some((name, what)) = text.split_once(' ') else {
+            return;
+        };
+        let what = what.trim_end();
+        let starts = |list: &[&str]| list.iter().any(|p| what.starts_with(p));
+        if starts(&["присоединил", "покинул", "has joined", "has left"]) {
+            self.others.insert(name.to_owned());
+        } else if starts(&["был повержен", "была повержена", "has been slain"])
+        {
+            if let Some(t) = seconds(stamp) {
+                self.deaths.push((t, name.to_owned()));
+            }
+        } else if what.starts_with('(')
+            && let Some((_, after)) = what.split_once(") ")
+            && (after.starts_with("достигает ") || after.starts_with("is now level "))
+            && let Some(level) = after.split(' ').find_map(|w| w.parse().ok())
+            && let Some(t) = seconds(stamp)
+        {
+            self.levels.push((t, name.to_owned(), level));
+        }
+    }
+
+    /// When the session ended, or `now` if it is still going on.
+    fn end(&self, now: u64) -> u64 {
+        let last = seconds(&self.last).unwrap_or(now);
+        if self.closed || now.saturating_sub(last) > BREAK {
+            last
+        } else {
+            now.max(last)
+        }
+    }
+
+    fn stats(&self, since: u64, now: u64) -> Option<Stats> {
+        let start = self.start?.max(since);
+        let end = self.end(now).max(start);
+        let mut s = Stats {
+            start,
+            total: end - start,
+            ..Stats::default()
+        };
+        let mut seeds: Vec<(&str, &str)> = vec![];
+        for v in &self.visits {
+            let (from, to) = (v.from.max(start), v.to.unwrap_or(end));
+            if to <= from {
+                continue;
+            }
+            let time = to - from;
+            match place(&v.id) {
+                Place::Safe => s.safe += time,
+                Place::Other => s.other += time,
+                Place::Map => {
+                    s.maps += time;
+                    // Back through the portal is still the same run.
+                    let key = (v.id.as_str(), v.seed.as_str());
+                    let i = seeds.iter().position(|k| *k == key).unwrap_or_else(|| {
+                        seeds.push(key);
+                        s.runs.push(Run {
+                            name: if v.name.is_empty() { &v.id } else { &v.name }.clone(),
+                            level: v.level,
+                            from,
+                            time: 0,
+                            now: false,
+                        });
+                        seeds.len() - 1
+                    });
+                    s.runs[i].time += time;
+                    s.runs[i].now = v.to.is_none() && end >= now;
+                }
+            }
+        }
+        s.runs.retain(|r| r.now || r.time >= SHORT);
+        let mine = |name: &String| !self.others.contains(name);
+        s.deaths = self
+            .deaths
+            .iter()
+            .filter(|(t, n)| *t >= start && mine(n))
+            .count();
+        for (t, name, level) in self
+            .levels
+            .iter()
+            .filter(|(t, n, _)| *t >= start && mine(n))
+        {
+            match s.levels.iter_mut().find(|l| l.name == *name) {
+                Some(l) => (l.to, l.at) = (*level, *t),
+                None => s.levels.push(Levels {
+                    name: name.clone(),
+                    from: level.saturating_sub(1),
+                    to: *level,
+                    at: *t,
+                }),
+            }
+        }
+        Some(s)
+    }
+}
+
+/// `2026/12/25 09:21:59`; a few log lines are continuations without one.
+fn stamped(s: &str) -> bool {
+    let b = s.as_bytes();
+    b[0].is_ascii_digit() && b[4] == b'/' && b[10] == b' ' && b[13] == b':'
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Run {
+    pub name: String,
+    pub level: u32,
+    pub from: u64,
+    pub time: u64,
+    /// The player is there right now.
+    pub now: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Levels {
+    pub name: String,
+    pub from: u32,
+    pub to: u32,
+    pub at: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub start: u64,
+    pub total: u64,
+    pub maps: u64,
+    pub safe: u64,
+    pub other: u64,
+    pub runs: Vec<Run>,
+    pub levels: Vec<Levels>,
+    pub deaths: usize,
+}
+
+impl Stats {
+    fn done(&self) -> impl Iterator<Item = u64> + '_ {
+        self.runs.iter().filter(|r| !r.now).map(|r| r.time)
+    }
+
+    pub fn finished(&self) -> usize {
+        self.done().count()
+    }
+
+    pub fn average(&self) -> Option<u64> {
+        let n = self.finished() as u64;
+        (n > 0).then(|| self.done().sum::<u64>() / n)
+    }
+
+    pub fn fastest(&self) -> Option<u64> {
+        self.done().min()
+    }
+}
+
+/// Difference between two counts of the currency tab.
+#[derive(Debug, PartialEq)]
+pub struct Income {
+    pub exalted: f64,
+    pub seconds: u64,
+    /// `(currency id, change, worth in exalted)`, the most valuable first.
+    pub parts: Vec<(String, i64, f64)>,
+}
+
+impl Income {
+    /// Both counts use today's rates, so a moving market is not an income.
+    fn between(a: &Shot, b: &Shot, rates: &Rates) -> Self {
+        let count = |s: &Shot, id: &str| {
+            let found = s.counts.iter().find(|(i, _)| i == id);
+            found.map_or(0, |(_, n)| i64::from(*n))
+        };
+        let mut ids: Vec<&String> = a.counts.iter().chain(&b.counts).map(|(i, _)| i).collect();
+        ids.sort();
+        ids.dedup();
+        let mut parts: Vec<_> = ids
+            .into_iter()
+            .map(|id| (id, count(b, id) - count(a, id)))
+            .filter(|(_, d)| *d != 0)
+            .map(|(id, d)| {
+                let worth = rates.exalted(id).unwrap_or(0.0) * d as f64;
+                (id.clone(), d, worth)
+            })
+            .collect();
+        parts.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+        Self {
+            exalted: parts.iter().map(|p| p.2).sum(),
+            seconds: b.time.saturating_sub(a.time),
+            parts,
+        }
+    }
+
+    /// Meaningless for a few minutes, so only after ten.
+    pub fn per_hour(&self) -> Option<f64> {
+        (self.seconds >= 600).then_some(self.exalted * 3600.0 / self.seconds as f64)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    /// The player pressed "start over" at this local time.
+    since: u64,
+    /// First count of the currency tab in this session.
+    pub base: Option<Shot>,
+    #[serde(skip)]
+    log: Log,
+    #[serde(skip)]
+    offset: u64,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    read: Option<Instant>,
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+impl Session {
+    /// Picks up what the game has written since the last time.
+    pub fn refresh(&mut self, game_dir: &str) {
+        if self
+            .read
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.read = Some(Instant::now());
+        let path = Path::new(game_dir).join("logs").join("Client.txt");
+        if path != self.path {
+            self.path = path;
+            self.offset = 0;
+            self.log = Log::default();
+        }
+        self.error = self.append().err().map(|e| e.to_string());
+    }
+
+    fn append(&mut self) -> io::Result<()> {
+        let mut f = File::open(&self.path)?;
+        let len = f.metadata()?.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.log = Log::default();
+        }
+        let from = self.offset.max(len.saturating_sub(TAIL));
+        f.seek(SeekFrom::Start(from))?;
+        let mut buf = Vec::with_capacity((len - from) as usize);
+        f.take(TAIL).read_to_end(&mut buf)?;
+        // The game may be in the middle of writing the last line.
+        let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        for l in buf[..whole].split(|b| *b == b'\n') {
+            if let Ok(l) = std::str::from_utf8(l) {
+                self.log.line(l);
+            }
+        }
+        self.offset = from + whole as u64;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Option<Stats> {
+        self.log.stats(self.since, local_now())
+    }
+
+    /// A fresh count of the currency tab: the first one is the baseline.
+    pub fn counted(&mut self, shot: &Shot) {
+        let start = self.log.start.unwrap_or(0).max(self.since);
+        let old = self.base.as_ref().is_none_or(|b| {
+            let long_ago = shot.time.saturating_sub(b.time) > 12 * 3600;
+            local(b.time) < start || (self.log.start.is_none() && long_ago)
+        });
+        if old {
+            self.base = Some(shot.clone());
+        }
+    }
+
+    /// A misread number was corrected before the second count.
+    pub fn corrected(&mut self, shot: &Shot) {
+        if let Some(b) = self.base.as_mut().filter(|b| b.time == shot.time) {
+            b.counts.clone_from(&shot.counts);
+        }
+    }
+
+    pub fn income(&self, shot: Option<&Shot>, rates: &Rates) -> Option<Income> {
+        let (base, shot) = (self.base.as_ref()?, shot?);
+        (shot.time > base.time).then(|| Income::between(base, shot, rates))
+    }
+
+    pub fn start_over(&mut self) {
+        self.since = local_now();
+        self.base = None;
+    }
+}
+
+pub fn local_now() -> u64 {
+    let t = unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    let text = format!(
+        "{}/{}/{} {}:{}:{}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    seconds(&text).unwrap_or(0)
+}
+
+/// Unix time to local seconds.
+pub fn local(unix: u64) -> u64 {
+    // Time zones differ by whole minutes; the rest is the clock ticking.
+    let shift = local_now() as i64 - trade::now() as i64;
+    let shift = (shift as f64 / 60.0).round() as i64 * 60;
+    unix.saturating_add_signed(shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log(lines: &str) -> Log {
+        let mut l = Log::default();
+        for s in lines.lines() {
+            l.line(s.trim_start());
+        }
+        l
+    }
+
+    fn at(time: &str) -> u64 {
+        seconds(&format!("2026/12/25 {time}")).unwrap()
+    }
+
+    const EVENING: &str = r#"
+        2026/12/24 23:00:00 1 a [INFO Client 1] Closing game gracefully
+        2026/12/25 08:00:00 ***** LOG FILE OPENING *****
+        2026/12/25 08:01:00 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+        2026/12/25 08:01:01 1 a [INFO Client 2] [SCENE] Set Source [(null)]
+        2026/12/25 08:01:01 1 a [INFO Client 2] [SCENE] Set Source [Убежище]
+        2026/12/25 08:01:02 1 a [INFO Client 2] [SCENE] Set Source [Атлас]
+        2026/12/25 08:10:00 1 a [DEBUG Client 2] Generating level 75 area "MapMesa" with seed 777
+        2026/12/25 08:10:01 1 a [INFO Client 2] [SCENE] Set Source [Плоскогорье]
+        2026/12/25 08:11:00 1 a [INFO Client 2] : Друг присоединился.
+        2026/12/25 08:12:00 1 a [INFO Client 2] : Герой (Хрономант) достигает 80 уровня
+        2026/12/25 08:12:30 1 a [INFO Client 2] : Друг (Дуэлянт) достигает 36 уровня
+        2026/12/25 08:13:00 1 a [INFO Client 2] : Герой был повержен.
+        2026/12/25 08:13:10 1 a [INFO Client 2] : Друг был повержен.
+        2026/12/25 08:13:20 1 a [INFO Client 2] #Шутник: : Герой был повержен.
+        2026/12/25 08:14:00 1 a [DEBUG Client 2] Generating level 65 area "HideoutFelled" with seed 1
+        2026/12/25 08:15:00 1 a [DEBUG Client 2] Generating level 75 area "MapMesa" with seed 777
+        2026/12/25 08:17:00 1 a [DEBUG Client 2] Generating level 32 area "G2_town" with seed 1
+        2026/12/25 08:18:00 1 a [DEBUG Client 2] Generating level 74 area "MapHive" with seed 5
+        2026/12/25 08:18:20 1 a [DEBUG Client 2] Generating level 72 area "Sanctum_1_Foyer_1" with seed 9
+        2026/12/25 08:20:20 1 a [DEBUG Client 2] Generating level 74 area "MapHive" with seed 6
+        2026/12/25 08:20:21 1 a [INFO Client 2] : Герой (Хрономант) достигает 81 уровня"#;
+
+    #[test]
+    fn reads_a_session() {
+        let l = log(EVENING);
+        let s = l.stats(0, at("08:22:20")).unwrap();
+        assert_eq!((s.start, s.total), (at("08:00:00"), 22 * 60 + 20));
+        assert_eq!(s.maps, 4 * 60 + 2 * 60 + 20 + 2 * 60);
+        assert_eq!(s.safe, 9 * 60 + 60 + 60);
+        assert_eq!(s.other, 2 * 60);
+        // One run through two portals, one misclick, one still going on.
+        let runs: Vec<_> = s.runs.iter().map(|r| (&*r.name, r.time, r.now)).collect();
+        assert_eq!(runs, [("Плоскогорье", 360, false), ("MapHive", 120, true)]);
+        assert_eq!(
+            (s.finished(), s.average(), s.fastest()),
+            (1, Some(360), Some(360))
+        );
+        assert_eq!(s.deaths, 1);
+        let up = Levels {
+            name: "Герой".into(),
+            from: 79,
+            to: 81,
+            at: at("08:20:21"),
+        };
+        assert_eq!(s.levels, [up]);
+    }
+
+    #[test]
+    fn starting_over_cuts_the_past() {
+        let l = log(EVENING);
+        let s = l.stats(at("08:16:00"), at("08:22:20")).unwrap();
+        assert_eq!(s.start, at("08:16:00"));
+        assert_eq!(s.runs[0].time, 60);
+        assert_eq!(s.deaths, 0);
+        assert_eq!((s.levels[0].from, s.levels[0].to), (80, 81));
+    }
+
+    #[test]
+    fn a_crash_does_not_end_the_session() {
+        let more = |t: &str| format!("{EVENING}\n2026/12/25 {t} ***** LOG FILE OPENING *****");
+        let l = log(&more("08:30:00"));
+        let s = l.stats(0, at("08:31:00")).unwrap();
+        assert_eq!(s.start, at("08:00:00"));
+        // The map ended with the last line written, not with the restart.
+        assert!(!s.runs.iter().any(|r| r.now));
+        let l = log(&more("09:30:00"));
+        let s = l.stats(0, at("09:31:00")).unwrap();
+        assert_eq!((s.start, s.runs.len(), s.deaths), (at("09:30:00"), 0, 0));
+    }
+
+    #[test]
+    fn a_closed_game_stops_the_clock() {
+        let l = log(&format!(
+            "{EVENING}\n2026/12/25 08:25:00 1 a [INFO Client 2] Closing game gracefully"
+        ));
+        let s = l.stats(0, at("08:29:00")).unwrap();
+        assert_eq!(s.total, 25 * 60);
+        assert!(!s.runs[1].now);
+    }
+
+    fn shot(time: u64, counts: &[(&str, u32)]) -> Shot {
+        Shot {
+            time,
+            counts: counts.iter().map(|(i, n)| ((*i).into(), *n)).collect(),
+        }
+    }
+
+    #[test]
+    fn income_is_the_difference_of_two_counts() {
+        let rates = Rates {
+            exalted_per_divine: 100.0,
+            divine: [("chaos".to_owned(), 0.05), ("divine".into(), 1.0)].into(),
+            ..Rates::default()
+        };
+        let mut s = Session::default();
+        let now = trade::now();
+        let first = shot(now, &[("chaos", 10), ("aug", 3)]);
+        s.counted(&first);
+        assert_eq!(s.income(Some(&first), &rates), None);
+        // Corrected before the second count: the baseline follows.
+        let first = shot(now, &[("chaos", 14), ("aug", 3)]);
+        s.corrected(&first);
+        let second = shot(now + 1800, &[("chaos", 10), ("divine", 1)]);
+        s.counted(&second);
+        s.corrected(&second);
+        let i = s.income(Some(&second), &rates).unwrap();
+        assert_eq!(i.exalted, 80.0);
+        assert_eq!(i.per_hour(), Some(160.0));
+        let parts: Vec<_> = i.parts.iter().map(|p| (&*p.0, p.1)).collect();
+        assert_eq!(parts, [("divine", 1), ("chaos", -4), ("aug", -3)]);
+        let soon = shot(now + 60, &[("chaos", 20)]);
+        assert_eq!(s.income(Some(&soon), &rates).unwrap().per_hour(), None);
+    }
+
+    #[test]
+    fn reads_only_what_is_new() {
+        let dir = std::env::temp_dir().join(format!("poe2lo-log-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let file = dir.join("logs").join("Client.txt");
+        let text = EVENING.trim_start().replace("        ", "");
+        let (a, b) = text.split_at(text.find("08:18:00").unwrap() + 30);
+        std::fs::write(&file, a).unwrap();
+        let mut s = Session::default();
+        s.refresh(dir.to_str().unwrap());
+        assert_eq!(s.log.visits.len(), 5);
+        std::fs::write(&file, format!("{a}{b}\n")).unwrap();
+        s.read = None;
+        s.refresh(dir.to_str().unwrap());
+        assert_eq!((s.log.visits.len(), s.log.levels.len()), (8, 3));
+        // The player emptied the file.
+        std::fs::write(&file, "").unwrap();
+        s.read = None;
+        s.refresh(dir.to_str().unwrap());
+        assert!(s.log.visits.is_empty() && s.error.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        s.read = None;
+        s.refresh(dir.to_str().unwrap());
+        assert!(s.error.is_some());
+    }
+}
