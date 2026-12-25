@@ -124,17 +124,27 @@ fn beside(exe: &Path, what: &str) -> PathBuf {
     exe.with_extension(format!("{what}.exe"))
 }
 
+/// Names for the file that makes way. More than one, because the first may be
+/// a copy that is still running and cannot be removed.
+const OLD: [&str; 5] = ["old", "old2", "old3", "old4", "old5"];
+
+fn aside(exe: &Path) -> PathBuf {
+    let free = |f: &PathBuf| !f.exists() || fs::remove_file(f).is_ok();
+    let mut names = OLD.iter().map(|n| beside(exe, n));
+    names.find(free).unwrap_or_else(|| beside(exe, OLD[0]))
+}
+
 /// Swaps the exe for `data` if `works` agrees. Windows does not let a running
 /// program be overwritten, but it can be renamed.
 fn replace(exe: &Path, data: &[u8], works: impl Fn(&Path) -> bool) -> Result<(), String> {
-    let (new, old) = (beside(exe, "new"), beside(exe, "old"));
+    let new = beside(exe, "new");
     let fail = |e: std::io::Error| format!("нет доступа к папке программы: {e}");
     fs::write(&new, data).map_err(fail)?;
     if !works(&new) {
         let _ = fs::remove_file(&new);
         return Err("новая версия не запускается на этом компьютере".into());
     }
-    let _ = fs::remove_file(&old);
+    let old = aside(exe);
     let swapped = fs::rename(exe, &old).and_then(|()| {
         fs::rename(&new, exe).inspect_err(|_| {
             let _ = fs::rename(&old, exe);
@@ -165,12 +175,14 @@ fn starts(exe: &Path, version: &str) -> bool {
     false
 }
 
-/// Removes what the previous update left behind.
+/// Removes what the previous update left behind. The download goes first: by
+/// the time an old copy has closed there may be a fresh one in its place.
 pub fn clean() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    for f in [beside(&exe, "old"), beside(&exe, "new")] {
+    let _ = fs::remove_file(beside(&exe, "new"));
+    for f in OLD.map(|n| beside(&exe, n)) {
         // Right after a restart the old copy may still be closing.
         for _ in 0..20 {
             if !f.exists() || fs::remove_file(&f).is_ok() {
@@ -185,6 +197,7 @@ pub fn clean() {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::windows::fs::OpenOptionsExt;
 
     fn answer() -> Value {
         json!({
@@ -203,6 +216,10 @@ mod tests {
     fn versions_compare_as_numbers() {
         assert!(numbers("0.10.0") > numbers("0.9.9"));
         assert!(numbers("1.0.0") > numbers("0.99.99"));
+        // Any number of versions may be skipped: only the latest is asked for.
+        for old in ["0.2.0", "0.3.0", "0.6.0", "0.9.5"] {
+            assert!(numbers(VERSION) > numbers(old), "{old}");
+        }
         for bad in ["1.0", "1.0.0.0", "1.0.x", "", "-1.0.0"] {
             assert_eq!(numbers(bad), None, "{bad}");
         }
@@ -260,6 +277,20 @@ mod tests {
             assert_eq!(fs::read(&exe).unwrap(), v);
             assert!(beside(&exe, "old").exists());
         }
+
+        // The old copy is still running: nobody may touch its file.
+        let running = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(beside(&exe, "old"))
+            .unwrap();
+        for v in [b"4th", b"5th"] {
+            replace(&exe, v, |_| true).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), v);
+        }
+        assert!(beside(&exe, "old2").exists() && !beside(&exe, "old3").exists());
+        drop(running);
+        assert_eq!(fs::read(beside(&exe, "old")).unwrap(), b"two");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
