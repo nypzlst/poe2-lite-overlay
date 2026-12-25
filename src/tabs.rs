@@ -555,7 +555,179 @@ fn fixed_slots(p: &Picture, r: &Reader, k: f32, (dx, dy): (i32, i32)) -> (Vec<St
             );
         }
         let side = SIDE * k * BASE / REF;
-        cells.push(Cell::new(cx - side / 2.0, cy - side / 2.0, side, k));
+        cells.push(Cell::new(
+            cx - side / 2.0,
+            cy - side / 2.0,
+            side,
+            side / SIDE,
+        ));
     }
     (stacks, cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pictures::tests::{drawing, made_up};
+    use crate::vision::tests::write;
+
+    const BOOK: [&str; 4] = ["chaos", "exalted|greater-exalted-orb", "divine", "a|b"];
+
+    struct Drawn(Picture, f32);
+
+    impl Drawn {
+        /// A window with the row of tab names; `name` changes the letters.
+        fn new(height: usize, folder: bool, name: u32) -> Self {
+            let k = height as f32 / REF;
+            let width = (900.0 * k) as usize;
+            let pixels = vec![0xff14_1210; width * height];
+            let mut d = Self(
+                Picture {
+                    width,
+                    height,
+                    pixels,
+                },
+                k,
+            );
+            let line = LINE + if folder { FOLDER } else { 0.0 };
+            d.fill(20.0, line - 30.0, 846.0, 30.0, 0xff28_2018);
+            d.fill(100.0, line - 30.0, 120.0, 30.0, 0xff78_6040);
+            d.fill(20.0, line - 1.5, 846.0, 3.0, 0xff78_6040);
+            for i in 0..6 {
+                let x = 115.0 + 15.0 * i as f32;
+                let tall = 4.0 + (name >> (2 * i) & 3) as f32 * 4.0;
+                d.fill(x, line - 22.0, 6.0, tall, 0xfff0_e8d8);
+            }
+            d
+        }
+
+        fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: u32) {
+            let at = |v: f32| (v * self.1).round() as usize;
+            for y in at(y)..at(y + h) {
+                self.0.pixels[y * self.0.width..][at(x)..at(x + w)].fill(c);
+            }
+        }
+
+        fn lines(&mut self, n: usize, down: f32) {
+            for i in 0..=n {
+                let at = PITCH * 12.0 / n as f32 * i as f32 - 1.0;
+                self.fill(GRID.0 + at, GRID.1 + down, 2.0, 840.0, 0xff58_4c3c);
+                self.fill(GRID.0, GRID.1 + at + down, 840.0, 2.0, 0xff58_4c3c);
+            }
+        }
+
+        /// The square of an item at `x`, `y`, both for a 1440 px window.
+        fn item(&mut self, x: f32, y: f32, side: f32, picture: u32, n: u32) {
+            self.fill(x, y, side, side, 0xff03_041c);
+            let Self(p, k) = self;
+            let (x0, y0, s) = (x * *k, y * *k, side * *k);
+            let icon = drawing(picture);
+            for y in y0.round() as usize..(y0 + s) as usize {
+                for x in x0.round() as usize..(x0 + s) as usize {
+                    let at = |v: usize, from: f32| ((v as f32 - from).max(0.0) / s * 64.0) as usize;
+                    let c = icon[at(y, y0).min(63) * 64 + at(x, x0).min(63)];
+                    if c != 0 {
+                        p.pixels[y * p.width + x] = c;
+                    }
+                }
+            }
+            if n > 0 {
+                let half = (SIDE / 2.0 - 0.5) * *k;
+                write(p, x0 + half, y0 + half, n);
+            }
+        }
+
+        fn cell(&mut self, column: usize, row: usize, down: f32, picture: u32, n: u32) {
+            let at = |i: usize, from: f32| from + PITCH * i as f32 + 1.0;
+            let (x, y) = (at(column, GRID.0), at(row, GRID.1) + down);
+            self.item(x, y, SIDE, picture, n);
+        }
+
+        fn look(&self) -> Option<Found> {
+            look(&self.0, &Reader::new(vec![]), Some(&made_up(&BOOK)))
+        }
+    }
+
+    fn counts(f: &Found) -> Vec<(String, u32, u32)> {
+        let one = |s: &Stack| (s.ids.join("|"), s.count, s.cells);
+        let mut all: Vec<_> = f.stacks.iter().map(one).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn stacks_of_an_ordinary_tab_are_added_up() {
+        for (h, folder) in [(1080, false), (1080, true), (1440, false), (2160, true)] {
+            let down = if folder { FOLDER } else { 0.0 };
+            let mut d = Drawn::new(h, folder, 7);
+            d.lines(12, down);
+            d.cell(0, 0, down, 1, 20);
+            d.cell(5, 3, down, 1, 13);
+            d.cell(11, 11, down, 3, 4);
+            // Two currencies with one picture, an item, an unknown stack.
+            d.cell(2, 7, down, 4, 5);
+            d.cell(8, 8, down, 90, 0);
+            d.cell(9, 1, down, 91, 7);
+            let f = d
+                .look()
+                .unwrap_or_else(|| panic!("высота {h}, папка {folder}"));
+            assert_eq!(f.kind, Kind::Grid);
+            assert!(f.label.is_some());
+            let want = [("a|b", 5, 1), ("chaos", 33, 2), ("divine", 4, 1)];
+            let want = want.map(|(id, n, c)| (id.to_owned(), n, c));
+            assert_eq!(counts(&f), want, "высота {h}, папка {folder}");
+            assert_eq!(f.strangers, 1);
+        }
+    }
+
+    #[test]
+    fn slots_of_a_special_tab_are_found_anywhere() {
+        let mut d = Drawn::new(1440, false, 7);
+        d.item(63.0, 243.0, 66.0, 1, 8);
+        d.item(511.0, 507.0, 66.0, 3, 12);
+        let f = d.look().unwrap();
+        assert_eq!(f.kind, Kind::Special);
+        let want = [("chaos", 8, 1), ("divine", 12, 1)];
+        assert_eq!(counts(&f), want.map(|(id, n, c)| (id.to_owned(), n, c)));
+    }
+
+    #[test]
+    fn an_empty_tab_is_a_tab_and_the_game_world_is_not() {
+        let mut d = Drawn::new(1080, false, 7);
+        d.lines(12, 0.0);
+        let f = d.look().unwrap();
+        assert_eq!((f.kind, f.stacks.len()), (Kind::Grid, 0));
+        let mut world = Drawn::new(1080, false, 7);
+        world.fill(0.0, 0.0, 900.0, 1440.0, 0xff30_3828);
+        assert!(world.look().is_none());
+    }
+
+    #[test]
+    fn tabs_are_told_apart_by_name() {
+        let name = |h, n| {
+            let mut d = Drawn::new(h, false, n);
+            d.lines(12, 0.0);
+            d.look().and_then(|f| f.label).unwrap()
+        };
+        assert!(name(1080, 7).same(&name(1080, 7)));
+        assert!(!name(1080, 7).same(&name(1080, 0b11_01_00_11_10_01)));
+        assert!(!name(1080, 7).same(&Label::default()));
+        assert!(
+            Label {
+                w: 3,
+                px: "zz".into()
+            }
+            .colors()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_mark_tells_greater_from_plain() {
+        let ids = || BOOK[1].split('|').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(by_mark(ids(), 0), ["exalted"]);
+        assert_eq!(by_mark(ids(), 2), ["greater-exalted-orb"]);
+        // Nothing perfect in this list: better to ask than to guess.
+        assert_eq!(by_mark(ids(), 3).len(), 2);
+    }
 }

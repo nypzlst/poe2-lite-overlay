@@ -428,7 +428,8 @@ pub mod tests {
         let k = p.height as f32 / 1440.0;
         let r = Reader::new(vec![]);
         let mut left = cx + FIRST.0 * k;
-        for d in n.to_string().bytes().map(|b| b - b'0') {
+        for (i, d) in n.to_string().bytes().map(|b| b - b'0').enumerate() {
+            let first = i == 0;
             let g = &r.known.iter().find(|g| g.glyph.digit == d).unwrap().glyph;
             let wide = usize::from(g.w) + 2 * RIM;
             let (x0, y0) = (left - RIM as f32 * k, cy + FIRST.1 * k);
@@ -445,8 +446,15 @@ pub mod tests {
                     let low = at(a, d) * (1.0 - u) + at(b, d) * u;
                     let v = (top * (1.0 - v) + low * v) as u8;
                     let i = y as usize * p.width + x as usize;
-                    // The rim must not wipe out the digit before.
-                    let v = v.max(p.pixels[i].to_be_bytes()[1]);
+                    // The rim must not wipe out the digit before, only what
+                    // was under the number.
+                    let shared = !first && (x as f32 + 0.5) < left + k;
+                    let old = if shared {
+                        p.pixels[i].to_be_bytes()[1]
+                    } else {
+                        0
+                    };
+                    let v = v.max(old);
                     p.pixels[i] = u32::from_be_bytes([255, v, v, v.max(40)]);
                 }
             }
