@@ -1,0 +1,108 @@
+{
+ "author": "Example",
+ "link": "https://example.com/poe-2/builds/bolt",
+ "ascendancy": "Sorceress2",
+ "name": "Bolt - endgame",
+ "passives": [
+  {
+   "id": "intelligence16"
+  },
+  {
+   "id": "intelligence35_"
+  },
+  {
+   "id": "energy_shield15"
+  }
+ ],
+ "skills": [
+  {
+   "id": "Metadata/Items/Gem/SkillGemFrostbolt",
+   "level_interval": [
+    1,
+    100
+   ],
+   "support_skills": [
+    {
+     "id": "Metadata/Items/Gem/SupportGemArcaneTempoTwo"
+    },
+    {
+     "id": "Metadata/Items/Gem/SupportGemIcicle"
+    },
+    {
+     "id": "Metadata/Items/Gem/SupportGemMagnifiedEffect"
+    }
+   ]
+  },
+  {
+   "id": "Metadata/Items/Gem/SkillGemBlasphemy",
+   "level_interval": [
+    1,
+    100
+   ],
+   "support_skills": [
+    {
+     "id": "Metadata/Items/Gem/SkillGemTemporalChains"
+    }
+   ]
+  },
+  {
+   "id": "Metadata/Items/Gem/SkillGemCastOnElementalAilment",
+   "level_interval": [
+    1,
+    100
+   ],
+   "support_skills": [
+    {
+     "id": "Metadata/Items/Gem/SkillGemColdSnap"
+    },
+    {
+     "id": "Metadata/Items/Gem/SupportGemEnergyRetention"
+    }
+   ]
+  }
+ ],
+ "inventory_slots": [
+  {
+   "inventory_id": "Ring2",
+   "level_interval": [
+    60,
+    100
+   ],
+   "slot_x": 0,
+   "slot_y": 0,
+   "additional_text": "Ruby Ring\n1. +31% to Fire Resistance\n2. +30 to maximum Life\n3. +28 to Strength"
+  },
+  {
+   "inventory_id": "Gloves1",
+   "level_interval": [
+    60,
+    100
+   ],
+   "slot_x": 0,
+   "slot_y": 0,
+   "additional_text": "Baroque Gloves\n1. +21% to Cold Resistance"
+  },
+  {
+   "inventory_id": "Ring1",
+   "unique_name": "Snakepit",
+   "slot_x": 0,
+   "slot_y": 0
+  },
+  {
+   "inventory_id": "Charm1",
+   "unique_name": "Sanguis Heroum",
+   "slot_x": 0,
+   "slot_y": 0
+  },
+  {
+   "inventory_id": "Belt1",
+   "level_interval": [
+    60,
+    100
+   ],
+   "slot_x": 0,
+   "slot_y": 0,
+   "additional_text": "Wide Belt\n1. +31% to Cold Resistance"
+  }
+ ]
+}

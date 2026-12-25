@@ -1,10 +1,12 @@
 pub mod app;
 pub mod config;
+pub mod guide;
 pub mod http;
 pub mod icons;
 pub mod item;
 pub mod killers;
 pub mod maps;
+pub mod names;
 pub mod ninja;
 pub mod query;
 pub mod raster;

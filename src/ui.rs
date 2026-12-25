@@ -10,6 +10,7 @@ use egui::{
 
 use crate::app::{Action, App, Look, Tab, Update};
 use crate::config::Slot;
+use crate::guide::{Block, File, Place, State};
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
 use crate::killers::Stone;
@@ -264,6 +265,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                 match app.tab {
                     Tab::Price => price(ui, app),
                     Tab::Stash => stash(ui, app),
+                    Tab::Guide => guide(ui, app),
                     Tab::Session => session(ui, app),
                     Tab::Maps => dangers(ui, app),
                     Tab::Rates => rates(ui, app),
@@ -295,6 +297,7 @@ fn header(ui: &mut Ui, app: &mut App) {
         for (t, name) in [
             (Tab::Price, "Цена"),
             (Tab::Stash, "Стеш"),
+            (Tab::Guide, "Гайд"),
             (Tab::Session, "Сессия"),
             (Tab::Maps, "Карты"),
             (Tab::Rates, "Курсы"),
@@ -1253,6 +1256,254 @@ fn dangers(ui: &mut Ui, app: &mut App) {
                 app.actions.push(Action::Apply);
             }
         });
+}
+
+// ---------------------------------------------------------------- guide
+
+const GET_FILE: &str = "Скачай свежий файл гайда. На Mobalytics это кнопка Download Build File \
+внизу страницы. Программа сама найдёт его в Загрузках, другие файлы там она не смотрит.";
+
+/// `25.12` for local seconds since 1970 (Howard Hinnant's algorithm).
+fn day(local: u64) -> String {
+    let z = local / 86_400 + 719_468;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:02}.{month:02}", doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn file_line(f: &File) -> String {
+    let t = local(f.time);
+    let place = match f.place {
+        Place::Game => "",
+        Place::Downloads => ", в Загрузках",
+    };
+    format!("{}  ({} {}{place})", f.title(), day(t), clock(t))
+}
+
+/// A list of guide files; returns the chosen one.
+fn choose_file(ui: &mut Ui, app: &App, id: &str, shown: &str, of: &[usize]) -> Option<usize> {
+    let mut got = None;
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width() - 8.0)
+        .selected_text(RichText::new(shown).size(13.0))
+        .truncate()
+        .show_ui(ui, |ui| {
+            for &i in of {
+                let line = file_line(&app.guide.files[i]);
+                if ui.selectable_label(line == shown, line).clicked() {
+                    got = Some(i);
+                }
+            }
+        });
+    got
+}
+
+fn guide(ui: &mut Ui, app: &mut App) {
+    let state = app.refresh_guide();
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(2));
+    let all: Vec<usize> = (0..app.guide.files.len()).collect();
+    let Some(mine) = app.guide.mine.clone() else {
+        ui.label("Покажет, что автор поменял в гайде: какой камень вынуть и какой поставить.");
+        if all.is_empty() {
+            ui.label(small(GET_FILE));
+        } else {
+            ui.label("Выбери файл, по которому собран твой персонаж:");
+            if let Some(i) = choose_file(ui, app, "mine", "Выбрать…", &all) {
+                app.guide.take(i);
+                app.guide_chosen();
+            }
+        }
+        return;
+    };
+    ui.label(small("Персонаж собран по файлу"));
+    let shown = format!("{}  ({})", mine.title, day(local(mine.time)));
+    if let Some(i) = choose_file(ui, app, "mine", &shown, &all) {
+        app.guide.take(i);
+        app.guide_chosen();
+        return;
+    }
+    if let Some(i) = app.guide.elsewhere() {
+        let title = app.guide.files[i].title();
+        ui.horizontal(|ui| {
+            if ui.button("Перейти").clicked() {
+                app.guide.take(i);
+                app.guide_chosen();
+            }
+            let t = format!("В игре включён другой гайд: {title}");
+            ui.add(Label::new(RichText::new(t).size(13.0).color(GOLD)).truncate());
+        });
+    }
+    let others = app.guide.others();
+    let compared = match state {
+        State::Newer(i) => Some(i),
+        _ => None,
+    };
+    if !others.is_empty() {
+        ui.label(small("Сравнить с файлом"));
+        let shown = compared.map_or("Выбрать…".into(), |i| {
+            file_line(&app.guide.files[i])
+        });
+        if let Some(i) = choose_file(ui, app, "new", &shown, &others) {
+            app.guide.picked = Some(app.guide.files[i].path.clone());
+            app.guide_chosen();
+            return;
+        }
+    }
+    ui.add_space(2.0);
+    let Some(i) = compared else {
+        no_news(ui, app, state, mine.time);
+        return;
+    };
+    let mut taken = false;
+    ui.horizontal(|ui| {
+        let b = ui.button("Я всё поменял");
+        let b = b.on_hover_text("Дальше сравнивать буду уже с этим файлом.");
+        taken = b.clicked();
+        guide_page(ui, app);
+        // Goes away once pressed, so nothing may stand to the right of it.
+        if app.guide.files[i].place == Place::Downloads && !app.guide.installed(i) {
+            let b = ui.button("Поставить в игру");
+            let b = b.on_hover_text("Скопирует файл в папку планировщика. Старый останется.");
+            if b.clicked() {
+                app.note = Some(match app.guide.install(i) {
+                    Ok(()) => "Готово. В игре открой дерево умений, кнопка планировщика вверху \
+                               слева, и выбери новый файл."
+                        .into(),
+                    Err(e) => format!("Файл не скопировался: {e}"),
+                });
+            }
+        }
+    });
+    if taken {
+        app.guide.finish(i);
+        app.guide_chosen();
+        app.note = None;
+        return;
+    }
+    let Some(c) = app.changes.take() else {
+        match app.names_error.clone() {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Загружаю русские названия…");
+                });
+            }
+            Some(e) => {
+                let t = format!("Названия не загрузились: {e}");
+                ui.label(RichText::new(t).color(BAD));
+                if ui.button("Повторить").clicked() {
+                    app.retry_names();
+                }
+            }
+        }
+        return;
+    };
+    let count = c.steps().count();
+    let done = c
+        .steps()
+        .filter(|s| app.guide.done.contains(&s.key))
+        .count();
+    ui.label(if count == 0 {
+        strong("Менять ничего не нужно", 16.0).color(GOOD)
+    } else if done == count {
+        strong("Всё сделано", 16.0).color(GOOD)
+    } else {
+        strong(format!("Изменений: {count}, сделано: {done}"), 16.0)
+    });
+    ScrollArea::vertical()
+        .id_salt("guide")
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (title, blocks) in [
+                ("Умения", &c.skills),
+                ("Вещи", &c.gear),
+                ("Пассивные умения", &c.tree),
+            ] {
+                if !blocks.is_empty() {
+                    ui.label(strong(title, 16.0));
+                    for b in blocks {
+                        guide_block(ui, app, b);
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+            if !c.tree.is_empty() {
+                ui.label(small(
+                    "Какие именно, игра подсветит на дереве, когда выберешь там новый файл.",
+                ));
+            }
+            if !c.numbers.is_empty() {
+                let t = format!("Только числа поменялись: {}.", c.numbers.join(", "));
+                ui.label(small(t));
+            }
+        });
+    app.changes = Some(c);
+}
+
+fn guide_block(ui: &mut Ui, app: &mut App, b: &Block) {
+    if !b.title.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(strong(&b.title, 14.0).color(GOLD));
+            if b.hint != b.title {
+                ui.add(Label::new(small(&b.hint)).truncate());
+            }
+        });
+    }
+    for s in &b.steps {
+        let mut on = app.guide.done.contains(&s.key);
+        let color = if on { DIM } else { TEXT };
+        let r = ui.checkbox(&mut on, RichText::new(&s.text).size(13.0).color(color));
+        if r.changed() {
+            if on {
+                app.guide.done.insert(s.key.clone());
+            } else {
+                app.guide.done.remove(&s.key);
+            }
+            app.guide.save();
+        }
+        if !s.hint.is_empty() {
+            r.on_hover_text(&s.hint);
+        }
+    }
+    ui.add_space(3.0);
+}
+
+fn guide_page(ui: &mut Ui, app: &mut App) {
+    let page = app.guide.own().and_then(|g| g.page()).map(str::to_owned);
+    if let Some(p) = page
+        && ui.button("Страница гайда").on_hover_text(&p).clicked()
+    {
+        app.actions.push(Action::Open(p));
+    }
+}
+
+fn no_news(ui: &mut Ui, app: &mut App, state: State, time: u64) {
+    const OLD: u64 = 7 * 86_400;
+    let age = now().saturating_sub(time);
+    if state == State::Unchanged {
+        ui.label(strong("Скачанный файл такой же", 16.0).color(GOOD));
+        ui.label("Автор ничего не менял.");
+    } else if age > OLD {
+        ui.label(strong(format!("Твоему файлу {}", ago(time)), 16.0).color(GOLD));
+        ui.label("За это время автор мог обновить гайд.");
+        ui.label(small(GET_FILE));
+    } else {
+        ui.label(strong("Файла новее пока нет", 16.0));
+        ui.label(small(GET_FILE));
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        guide_page(ui, app);
+        if app.guide.can_reopen() && ui.button("Вернуть сравнение").clicked() {
+            app.guide.reopen();
+            app.guide_chosen();
+        }
+    });
 }
 
 // ---------------------------------------------------------------- session

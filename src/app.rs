@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::config::{Config, Slot};
+use crate::guide::{self, Changes, Shelf, State};
 use crate::http::Client;
 use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
 use crate::killers::{AREA, Diary, Stone};
 use crate::maps::Danger;
+use crate::names::Names;
 use crate::ninja::Rates;
 use crate::query::Search;
 use crate::session::{Session, local_now};
@@ -28,6 +30,7 @@ use crate::vision::{Picture, Reader, Reading};
 pub enum Tab {
     Price,
     Stash,
+    Guide,
     Session,
     Maps,
     Rates,
@@ -67,6 +70,7 @@ enum Reply {
     Lots(Result<Found, Error>),
     Rates(Result<Rates, String>),
     Icon(Loaded),
+    Names(Result<Names, String>),
     Updated(Result<Option<String>, String>),
 }
 
@@ -124,6 +128,12 @@ pub struct App {
     pub stash: Stash,
     pub session: Session,
     pub diary: Diary,
+    pub guide: Shelf,
+    /// What the author has changed, once the names for it are there.
+    pub changes: Option<Changes>,
+    names: Option<Names>,
+    names_busy: bool,
+    pub names_error: Option<String>,
     pub icons: Icons,
     pub update: Update,
     update_time: Option<Instant>,
@@ -179,6 +189,11 @@ impl App {
             stash,
             session: store::load("session.json").unwrap_or_default(),
             diary: store::load("maps.json").unwrap_or_default(),
+            guide: Shelf::load(),
+            changes: None,
+            names: None,
+            names_busy: false,
+            names_error: None,
             icons,
             update: Update::Unknown,
             update_time: None,
@@ -230,6 +245,16 @@ impl App {
                     }
                 }
                 Reply::Icon(i) => self.icons.put(i),
+                Reply::Names(r) => {
+                    self.names_busy = false;
+                    match r {
+                        Ok(n) => {
+                            self.names = Some(n);
+                            self.changes = None;
+                        }
+                        Err(e) => self.names_error = Some(e),
+                    }
+                }
                 Reply::Updated(r) => {
                     self.update = match r {
                         Ok(Some(v)) => Update::Ready(v),
@@ -519,6 +544,64 @@ impl App {
             mods: (!it.unidentified).then_some(mods),
         });
         self.save_diary();
+    }
+
+    /// Looks for new guide files and compares the right one with the player's.
+    pub fn refresh_guide(&mut self) -> State {
+        if self.guide.refresh() {
+            self.changes = None;
+        }
+        let state = self.guide.state();
+        if let State::Newer(i) = state
+            && self.changes.is_none()
+        {
+            self.want_names(i);
+            if let (Some(n), Some(own)) = (&self.names, self.guide.own()) {
+                self.changes = Some(guide::compare(own, &self.guide.files[i].guide, n));
+            }
+        }
+        state
+    }
+
+    /// Another file was chosen, on either side of the comparison.
+    pub fn guide_chosen(&mut self) {
+        self.changes = None;
+    }
+
+    pub fn names_ready(&self) -> bool {
+        self.names.is_some() && !self.names_busy
+    }
+
+    pub fn retry_names(&mut self) {
+        self.names_error = None;
+    }
+
+    /// Names are loaded only for a comparison, and then kept on disk.
+    fn want_names(&mut self, new: usize) {
+        if self.names_busy || self.names_error.is_some() {
+            return;
+        }
+        let new = &self.guide.files[new].guide;
+        let gems = self.guide.own().into_iter().chain([new]);
+        let gems = gems.flat_map(guide::Guide::gems);
+        let fresh = match &self.names {
+            Some(n) => n.fresh(gems, trade::now()),
+            None => {
+                let (kept, fresh) = Names::kept(gems);
+                self.names = kept;
+                fresh
+            }
+        };
+        if fresh {
+            return;
+        }
+        self.names_busy = true;
+        let (out, wake) = (self.reply_to.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let r = Client::new().and_then(|c| Names::load(&c));
+            let _ = out.send(Reply::Names(r));
+            wake();
+        });
     }
 
     pub fn save_diary(&self) {

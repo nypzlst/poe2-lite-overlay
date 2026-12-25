@@ -4,8 +4,10 @@
 //! `GetMessage` until a key, a mouse move over the panel or a reply arrives.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
 
@@ -15,6 +17,7 @@ use egui::{
 };
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -33,9 +36,11 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::GUID;
 
 use crate::app::{Action, App, Tab};
 use crate::config::{ALT, CTRL, Hotkey, SHIFT, Slot};
+use crate::guide::Folders;
 use crate::item;
 use crate::raster::{Canvas, Painter};
 use crate::{store, ui, update, vision};
@@ -201,6 +206,7 @@ pub fn run() {
             PostMessageW(target as HWND, WM_WAKE, 0, 0);
         });
         app.autostart = autostart();
+        app.guide.folders = folders();
         app.check_updates(false);
         let ctx = egui::Context::default();
         ui::style(&ctx);
@@ -1143,6 +1149,24 @@ fn open(what: &str) {
             null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Documents and downloads may have been moved to another drive.
+fn folders() -> Folders {
+    let known = |id: &GUID| unsafe {
+        let mut p: *mut u16 = null_mut();
+        let ok = SHGetKnownFolderPath(id, 0, null_mut(), &mut p) == 0 && !p.is_null();
+        let dir = ok.then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(p, len)))
+        });
+        CoTaskMemFree(p.cast());
+        dir
+    };
+    Folders {
+        game: known(&FOLDERID_Documents).map(|d| d.join("My Games").join("Path of Exile 2")),
+        downloads: known(&FOLDERID_Downloads),
     }
 }
 

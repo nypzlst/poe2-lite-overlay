@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Event, Pos2, RawInput, Rect, ViewportId, vec2};
 use poe2_lite_overlay::app::{App, Look, Tab, Update};
+use poe2_lite_overlay::guide::{Folders, Shelf};
 use poe2_lite_overlay::item;
 use poe2_lite_overlay::killers::{Diary, Stone};
 use poe2_lite_overlay::maps::{self, Danger};
@@ -165,6 +166,7 @@ fn main() {
     }
     app.stash.history.extend(last);
     s.save(&mut app, "5-stash");
+    guides(&mut s, &mut app);
     session(&mut s, &mut app);
     waystones(&mut s, &mut app);
     app.tab = Tab::Rates;
@@ -176,6 +178,68 @@ fn main() {
     s.save(&mut app, "8-update");
     app.update = Update::Failed("нет соединения с сервером".into());
     s.save(&mut app, "9-update-failed");
+}
+
+/// A made-up guide and its next version. With `GUIDES` set to a folder with
+/// `old` and `new` in it, the last pictures use the files from there.
+fn guides(s: &mut Shot, app: &mut App) {
+    let day = |d: u64| std::time::SystemTime::now() - Duration::from_secs(d * 86_400);
+    let write = |path: &str, text: &[u8], d: u64| {
+        std::fs::write(path, text).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(day(d)).unwrap();
+    };
+    let root = format!("{}/guides", s.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    let (game, new) = (format!("{root}/game"), format!("{root}/downloads"));
+    std::fs::create_dir_all(format!("{game}/BuildPlanner")).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    app.guide.folders = Folders {
+        game: Some(game.clone().into()),
+        downloads: Some(new.clone().into()),
+    };
+    app.tab = Tab::Guide;
+    app.note = None;
+    s.save(app, "4a-guide-none");
+    let old = include_str!("../tests/fixtures/guide_old.build");
+    write(
+        &format!("{game}/BuildPlanner/Bolt.build"),
+        old.as_bytes(),
+        14,
+    );
+    let again = || std::thread::sleep(Duration::from_millis(2100));
+    again();
+    s.save(app, "4b-guide-choose");
+    app.guide.take(0);
+    app.guide_chosen();
+    s.save(app, "4c-guide-old");
+    let fresh = include_str!("../tests/fixtures/guide_new.build");
+    write(&format!("{new}/Bolt.build"), fresh.as_bytes(), 0);
+    again();
+    app.refresh_guide();
+    wait(app, "названия", |a| a.names_ready());
+    s.save(app, "4d-guide-changes");
+    let keys: Vec<String> = app
+        .changes
+        .iter()
+        .flat_map(|c| c.steps())
+        .map(|s| s.key.clone())
+        .collect();
+    app.guide.done.extend(keys.into_iter().take(3));
+    app.guide.install(0).unwrap();
+    s.save(app, "4e-guide-done");
+    if let Ok(dir) = std::env::var("GUIDES") {
+        app.guide = Shelf::default();
+        app.guide.folders = Folders {
+            game: Some(format!("{dir}/old").into()),
+            downloads: Some(format!("{dir}/new").into()),
+        };
+        app.guide_chosen();
+        s.save(app, "4f-guide-real");
+        if let Some(c) = &app.changes {
+            println!("{c:#?}");
+        }
+    }
 }
 
 /// With `GAME_DIR` set the last picture uses the real log.
