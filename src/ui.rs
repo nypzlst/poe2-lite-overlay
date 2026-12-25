@@ -859,6 +859,19 @@ fn tab_name(ui: &mut Ui, t: &Counted) {
     ui.painter().image(x.id(), rect, all, Color32::WHITE);
 }
 
+/// The system font has no such sign.
+fn arrow(ui: &mut Ui, open: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+    let points = if open {
+        [(0.0, 0.2), (1.0, 0.2), (0.5, 0.8)]
+    } else {
+        [(0.2, 0.0), (0.8, 0.5), (0.2, 1.0)]
+    };
+    let at = |(x, y)| rect.lerp_inside(vec2(x, y));
+    let shape = egui::Shape::convex_polygon(points.map(at).to_vec(), color, egui::Stroke::NONE);
+    ui.painter().add(shape);
+}
+
 fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
     let some = !app.stash.tabs.is_empty();
     let sum = some.then(|| money(app.stash.tabs_total(&app.rates), &app.rates));
@@ -892,8 +905,7 @@ fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
                 let rest = ui.available_rect_before_wrap();
                 let r = ui.interact(rest, ui.id().with(("tab", t.id)), Sense::click());
                 let color = if r.hovered() { TEXT } else { DIM };
-                let arrow = if open { "⏷" } else { "⏵" };
-                ui.label(RichText::new(arrow).size(12.0).color(color));
+                arrow(ui, open, color);
                 tab_name(ui, t);
                 ui.add(Label::new(small(ago(t.time))).truncate());
                 r.on_hover_cursor(egui::CursorIcon::PointingHand)
