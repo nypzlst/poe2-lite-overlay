@@ -12,6 +12,7 @@ use crate::app::{Action, App, Look, Tab, Update};
 use crate::config::Slot;
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
+use crate::maps::{self, Danger};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
 use crate::session::{Income, Stats, local};
@@ -263,6 +264,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                     Tab::Price => price(ui, app),
                     Tab::Stash => stash(ui, app),
                     Tab::Session => session(ui, app),
+                    Tab::Maps => dangers(ui, app),
                     Tab::Rates => rates(ui, app),
                     Tab::Settings => settings(ui, app),
                 }
@@ -293,6 +295,7 @@ fn header(ui: &mut Ui, app: &mut App) {
             (Tab::Price, "Цена"),
             (Tab::Stash, "Стеш"),
             (Tab::Session, "Сессия"),
+            (Tab::Maps, "Карты"),
             (Tab::Rates, "Курсы"),
             (Tab::Settings, "Настройки"),
         ] {
@@ -343,6 +346,10 @@ fn price(ui: &mut Ui, app: &mut App) {
         return;
     };
     item_card(ui, app, &c.item);
+    let stone = c.item.is_waystone();
+    if stone {
+        waystone(ui, app, &c.item);
+    }
     let mut search = false;
     let mut keep = false;
     if let Some(id) = &c.rate_id {
@@ -355,12 +362,29 @@ fn price(ui: &mut Ui, app: &mut App) {
             .id_salt("filters")
             .max_height(half)
             .show(ui, |ui| {
-                filters(ui, &mut c.search);
+                if stone {
+                    ui.collapsing(
+                        small("Искать цену по свойствам"),
+                        |ui| {
+                            filters(ui, &mut c.search);
+                        },
+                    );
+                } else {
+                    filters(ui, &mut c.search);
+                }
             });
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let busy = matches!(c.look, Look::Busy) || waiting(&c.look).is_some();
-            let b = egui::Button::new(strong("Искать", 14.0)).fill(Color32::from_rgb(92, 72, 36));
+            let b = egui::Button::new(strong(
+                if stone {
+                    "Узнать цену"
+                } else {
+                    "Искать"
+                },
+                14.0,
+            ))
+            .fill(Color32::from_rgb(92, 72, 36));
             search = ui.add_enabled(!busy, b).clicked();
             if let Look::Done(f) = &c.look {
                 if ui.button("Открыть в браузере").clicked() {
@@ -406,7 +430,6 @@ fn item_card(ui: &mut Ui, app: &App, it: &Item) {
         facts.push(it.base.clone());
     }
     facts.extend(it.ilvl.map(|l| format!("ур. {l}")));
-    facts.extend(it.waystone_tier.map(|l| format!("путевой камень {l}")));
     for (on, t) in [
         (it.corrupted, "осквернён"),
         (it.mirrored, "отражён"),
@@ -959,6 +982,141 @@ fn lots(ui: &mut Ui, app: &mut App) {
         }
         ui.label(small(t));
     }
+}
+
+// ---------------------------------------------------------------- maps
+
+/// A modifier with a tick meaning "dangerous"; the whole line can be clicked.
+fn danger_row(ui: &mut Ui, app: &mut App, d: Danger, text: &str) {
+    let mut on = maps::is_marked(&app.cfg.dangers, &d);
+    let text = RichText::new(text)
+        .size(13.0)
+        .color(if on { BAD } else { TEXT });
+    if ui.checkbox(&mut on, text).changed() {
+        maps::toggle(&mut app.cfg.dangers, d);
+        app.actions.push(Action::Apply);
+    }
+}
+
+/// The answer to "can I run this one?".
+fn waystone(ui: &mut Ui, app: &mut App, it: &Item) {
+    let of: Vec<Danger> = it.mods.iter().map(Danger::of).collect();
+    let bad = of
+        .iter()
+        .filter(|d| maps::is_marked(&app.cfg.dangers, d))
+        .count();
+    let (title, color) = if it.unidentified {
+        ("Не опознан: свойства неизвестны".into(), GOLD)
+    } else if bad > 0 {
+        (format!("Опасных свойств: {bad}"), BAD)
+    } else if app.cfg.dangers.is_empty() {
+        ("Отметь, что для тебя опасно".into(), GOLD)
+    } else {
+        ("Опасных свойств нет".into(), GOOD)
+    };
+    ui.add_space(4.0);
+    ui.label(strong(title, 18.0).color(color));
+    for (m, d) in it.mods.iter().zip(of) {
+        let text = crate::text::without_ranges(&m.text).replace('\n', " ");
+        danger_row(ui, app, d, &text);
+    }
+    if !it.waystone_facts.is_empty() {
+        let facts = it.waystone_facts.iter();
+        let facts: Vec<String> = facts.map(|(n, v)| format!("{n}: {v}")).collect();
+        ui.label(small(facts.join("  ·  ")));
+    }
+    ui.add_space(4.0);
+}
+
+/// Search strings are worth keeping: the list changes far less often than
+/// the window is drawn.
+fn searches(ui: &Ui, list: &[Danger]) -> Option<(String, String)> {
+    type Kept = (Vec<Danger>, Option<(String, String)>);
+    let id = ui.id().with("searches");
+    if let Some((l, s)) = ui.data(|d| d.get_temp::<Kept>(id))
+        && l == list
+    {
+        return s;
+    }
+    let s = maps::search(list, true).zip(maps::search(list, false));
+    ui.data_mut(|d| d.insert_temp::<Kept>(id, (list.to_vec(), s.clone())));
+    s
+}
+
+fn dangers(ui: &mut Ui, app: &mut App) {
+    let key = app.cfg.price.label();
+    ui.label("Отметь свойства, с которыми твоему билду не справиться.");
+    ui.label(small(format!(
+        "{key} на путевом камне покажет их красным. Отмечать можно и там."
+    )));
+    ui.add_space(4.0);
+    let found = searches(ui, &app.cfg.dangers);
+    // Remembers what was copied, so an edited list asks for a new copy.
+    let id = ui.id().with("copied");
+    ui.horizontal(|ui| {
+        for (name, dangerous) in [
+            ("Скопировать: опасные", true),
+            ("Скопировать: безопасные", false),
+        ] {
+            let b = ui.add_enabled(found.is_some(), egui::Button::new(name));
+            if let (true, Some((bad, good))) = (b.clicked(), &found) {
+                ui.ctx()
+                    .copy_text(if dangerous { bad } else { good }.clone());
+                ui.data_mut(|d| d.insert_temp(id, bad.clone()));
+            }
+        }
+    });
+    if let Some((bad, good)) = &found {
+        let long = bad.chars().count().max(good.chars().count());
+        // One line whatever happens: the buttons must not jump.
+        let line = if long > maps::MAX_SEARCH {
+            RichText::new(format!("Вышло {long} знаков, игра может обрезать строку"))
+                .size(12.0)
+                .color(BAD)
+        } else if ui.data(|d| d.get_temp::<String>(id)).as_ref() == Some(bad) {
+            RichText::new("Скопировано. Вставь в поиск тайника: Ctrl+V")
+                .size(12.0)
+                .color(GOOD)
+        } else {
+            small(bad)
+        };
+        ui.add(Label::new(line).truncate());
+    } else {
+        ui.label(small("Строка подсветит камни в тайнике по твоему списку."));
+    }
+    ui.add_space(4.0);
+    ScrollArea::vertical()
+        .id_salt("dangers")
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let known: Vec<Danger> = maps::known().collect();
+            let mut rest = known.iter();
+            for (title, mods) in maps::GROUPS {
+                section(ui, title, None);
+                for d in rest.by_ref().take(mods.len()) {
+                    danger_row(ui, app, d.clone(), &d.text);
+                }
+                ui.add_space(4.0);
+            }
+            let own = app.cfg.dangers.iter();
+            let own: Vec<Danger> = own
+                .filter(|d| !maps::is_marked(&known, d))
+                .cloned()
+                .collect();
+            if !own.is_empty() {
+                section(ui, "Отмечено на камнях", None);
+                for d in own {
+                    let text = d.text.clone();
+                    danger_row(ui, app, d, &text);
+                }
+            }
+            if !app.cfg.dangers.is_empty() && ui.button("Снять все отметки").clicked()
+            {
+                app.cfg.dangers.clear();
+                app.actions.push(Action::Apply);
+            }
+        });
 }
 
 // ---------------------------------------------------------------- session

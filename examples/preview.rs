@@ -6,7 +6,7 @@ use egui::{Event, Pos2, RawInput, Rect, ViewportId, vec2};
 use poe2_lite_overlay::app::{App, Look, Tab, Update};
 use poe2_lite_overlay::raster::{Canvas, Painter};
 use poe2_lite_overlay::vision::Picture;
-use poe2_lite_overlay::{stash::Day, ui};
+use poe2_lite_overlay::{maps, stash::Day, ui};
 
 struct Shot {
     ctx: egui::Context,
@@ -160,6 +160,7 @@ fn main() {
     app.stash.history.extend(last);
     s.save(&mut app, "5-stash");
     session(&mut s, &mut app);
+    waystones(&mut s, &mut app);
     app.tab = Tab::Rates;
     s.save(&mut app, "6-rates");
     app.tab = Tab::Settings;
@@ -203,4 +204,32 @@ fn session(s: &mut Shot, app: &mut App) {
         println!("журнал прочитан за {:?}", start.elapsed());
         s.save(app, "5d-session-real");
     }
+}
+
+fn waystones(s: &mut Shot, app: &mut App) {
+    let text = std::fs::read_to_string("tests/fixtures/waystones_ru.txt").unwrap();
+    let stones: Vec<&str> = text.split("\n\n").collect();
+    app.cfg.dangers.clear();
+    app.item_text(stones[0], false);
+    s.save(app, "5e-stone-first");
+    let hard = [
+        "молнии",
+        "Игроки имеют",
+        "критического",
+        "Слабостью",
+        "максимум",
+    ];
+    for d in maps::known().filter(|d| hard.iter().any(|h| d.text.contains(h))) {
+        maps::toggle(&mut app.cfg.dangers, d);
+    }
+    app.item_text(stones[0], false);
+    s.save(app, "5f-stone-bad");
+    let closed = stones.iter().find(|t| t.contains("Неопознано")).unwrap();
+    app.item_text(closed, false);
+    s.save(app, "5g-stone-closed");
+    app.tab = Tab::Maps;
+    app.note = None;
+    s.save(app, "5h-maps");
+    app.cfg.dangers.clear();
+    s.save(app, "5i-maps-empty");
 }

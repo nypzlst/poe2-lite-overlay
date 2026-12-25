@@ -45,6 +45,8 @@ pub struct Item {
     pub ilvl: Option<u32>,
     pub level: Option<u32>,
     pub waystone_tier: Option<u32>,
+    /// What the waystone promises: revivals, rarity, pack size.
+    pub waystone_facts: Vec<(String, String)>,
     pub quality: Option<u32>,
     pub sockets: u32,
     pub armour: Option<f64>,
@@ -175,6 +177,12 @@ pub fn parse(text: &str, db: &Db) -> Option<Item> {
     Some(it)
 }
 
+impl Item {
+    pub fn is_waystone(&self) -> bool {
+        self.category == Some("map.waystone")
+    }
+}
+
 fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.strip_prefix(name)?
         .trim_start()
@@ -209,6 +217,14 @@ fn read_names(it: &mut Item, names: &[&str], db: &Db) {
             }
         }
         None => it.base = base.to_owned(),
+    }
+    // `Путевой камень (Ур. 15)`: the level is a part of the base type.
+    if let Some(rest) = it.base.strip_prefix("Путевой камень") {
+        it.category = Some("map.waystone");
+        it.waystone_tier = rest
+            .split_once("(Ур. ")
+            .and_then(|(_, r)| first_number(r))
+            .map(|n| n as u32);
     }
 }
 
@@ -253,6 +269,15 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
             "Атак в секунду" => it.aps = num,
             "Уровень предмета" => it.ilvl = int,
             "Уровень путевого камня" => it.waystone_tier = int,
+            "Доступно возрождений"
+            | "Редкость предметов"
+            | "Размер групп монстров"
+            | "Шанс выпадения путевого камня"
+            | "Редкость монстров"
+            | "Эффективность монстров" => {
+                let v = v.trim_end_matches("(augmented)").trim_end();
+                it.waystone_facts.push((name.trim().into(), v.into()));
+            }
             "Уровень" => {
                 it.level = int;
                 uncut_level = int;

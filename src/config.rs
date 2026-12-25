@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::maps::Danger;
+
 pub const ALT: u8 = 1;
 pub const CTRL: u8 = 2;
 pub const SHIFT: u8 = 4;
@@ -82,6 +84,8 @@ pub struct Config {
     /// The player allowed reading the game's own log.
     pub read_log: bool,
     pub game_dir: String,
+    /// Waystone modifiers the player does not want to meet.
+    pub dangers: Vec<Danger>,
     pub price: Hotkey,
     pub snapshot: Hotkey,
     pub add: Hotkey,
@@ -100,6 +104,7 @@ impl Default for Config {
             auto_update: true,
             read_log: false,
             game_dir: String::new(),
+            dangers: vec![],
             price: Hotkey::new(CTRL, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),
             add: Hotkey::new(CTRL | ALT, b'A'),

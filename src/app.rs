@@ -27,6 +27,7 @@ pub enum Tab {
     Price,
     Stash,
     Session,
+    Maps,
     Rates,
     Settings,
 }
@@ -345,6 +346,9 @@ impl App {
             return;
         }
         self.next_id += 1;
+        // Waystones are looked through by the dozen, mostly for their
+        // modifiers: that must not eat up the site's limit of searches.
+        let is_waystone = item.is_waystone();
         let search = Search::new(&item, self.cfg.min_percent);
         self.check = Some(Check {
             id: self.next_id,
@@ -362,7 +366,7 @@ impl App {
                 self.keep_checked();
                 self.tab = Tab::Stash;
             }
-        } else if self.cfg.auto_search || add {
+        } else if add || (self.cfg.auto_search && !is_waystone) {
             self.run_search();
         }
     }

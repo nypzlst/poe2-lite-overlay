@@ -1,6 +1,7 @@
 use std::fs;
 
 use poe2_lite_overlay::item::{self, Affix, Item, Rarity};
+use poe2_lite_overlay::maps::{self, Danger};
 use poe2_lite_overlay::statdb::{Db, Kind};
 
 fn db() -> Db {
@@ -132,4 +133,23 @@ fn currency_stack() {
     assert_eq!((it.currency_id.as_deref(), it.stack), (Some("chaos"), 15));
     assert!(item::parse("просто текст", &db).is_none());
     assert!(!item::looks_like_item("просто текст"));
+}
+
+#[test]
+fn real_waystones_match_the_danger_list() {
+    let db = db();
+    let known: Vec<_> = maps::known().collect();
+    let text = fs::read_to_string("tests/fixtures/waystones_ru.txt").unwrap();
+    let mut seen = 0;
+    for t in text.split("\n\n") {
+        let it = item::parse(t, &db).unwrap();
+        assert!(it.is_waystone() && it.waystone_tier >= Some(9), "{t}");
+        assert_eq!(it.unidentified, it.mods.is_empty(), "{t}");
+        for m in &it.mods {
+            let d = Danger::of(m);
+            assert!(known.contains(&d), "{d:?}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 100, "{seen}");
 }
