@@ -3,6 +3,7 @@ pub mod config;
 pub mod http;
 pub mod icons;
 pub mod item;
+pub mod killers;
 pub mod maps;
 pub mod ninja;
 pub mod query;

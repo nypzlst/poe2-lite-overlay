@@ -4,9 +4,13 @@ use std::time::{Duration, Instant};
 
 use egui::{Event, Pos2, RawInput, Rect, ViewportId, vec2};
 use poe2_lite_overlay::app::{App, Look, Tab, Update};
+use poe2_lite_overlay::item;
+use poe2_lite_overlay::killers::{Diary, Stone};
+use poe2_lite_overlay::maps::{self, Danger};
 use poe2_lite_overlay::raster::{Canvas, Painter};
+use poe2_lite_overlay::session::MapRun;
 use poe2_lite_overlay::vision::Picture;
-use poe2_lite_overlay::{maps, stash::Day, ui};
+use poe2_lite_overlay::{stash::Day, ui};
 
 struct Shot {
     ctx: egui::Context,
@@ -234,4 +238,77 @@ fn waystones(s: &mut Shot, app: &mut App) {
     s.save(app, "5h-maps");
     app.cfg.dangers.clear();
     s.save(app, "5i-maps-empty");
+    killers(s, app, &stones);
+}
+
+/// Made-up maps on real waystones: the player cannot stand one modifier.
+fn killers(s: &mut Shot, app: &mut App, stones: &[&str]) {
+    app.cfg.read_log = false;
+    s.save(app, "5j-killers-off");
+    app.cfg.read_log = true;
+    app.diary = Diary::default();
+    s.save(app, "5k-killers-none");
+    let db = app.db.clone().unwrap();
+    let day = app.session.stats().unwrap().start + 100_000;
+    let names = ["Плоскогорье", "Улей", "Ржавая чаша", "Ущелье"];
+    let mut runs = vec![];
+    for (i, text) in stones.iter().cycle().take(60).enumerate() {
+        let it = item::parse(text, &db).unwrap();
+        let mods: Vec<_> = it.mods.iter().map(Danger::of).collect();
+        let bad = mods.iter().any(|m| m.text.contains("подожженной"));
+        let from = day + i as u64 * 600;
+        app.diary.check(Stone {
+            time: from - 40,
+            title: it.name.clone().unwrap_or(it.base),
+            level: 79,
+            mods: (!it.unidentified).then_some(mods),
+        });
+        runs.push((from, u32::from(if bad { i % 5 != 0 } else { i % 9 == 0 })));
+        if i == 9 || i == 59 {
+            let run = |(n, (from, deaths)): (usize, &(u64, u32))| MapRun {
+                id: "MapMesa".into(),
+                seed: n.to_string(),
+                name: names[n % 4].into(),
+                level: 79,
+                from: *from,
+                home: from - 90,
+                time: 400,
+                deaths: *deaths,
+                now: false,
+            };
+            app.diary.follow(runs.iter().enumerate().map(run).collect());
+            app.tab = Tab::Maps;
+            s.save(
+                app,
+                if i == 9 {
+                    "5l-killers-few"
+                } else {
+                    "5m-killers"
+                },
+            );
+        }
+    }
+    // Opens the list of maps, then the choice of a waystone for the first one.
+    for (at, name) in [
+        ((80.0, 512.0), "5m2-recorded"),
+        ((200.0, 563.0), "5m3-choice"),
+    ] {
+        let pos = Pos2::from(at);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        s.frame(app, vec![Event::PointerMoved(pos)], None);
+        s.frame(app, vec![button(true)], None);
+        s.frame(app, vec![button(false)], None);
+        for _ in 0..8 {
+            s.frame(app, vec![], None);
+        }
+        s.save(app, name);
+    }
+    let cursed = stones.iter().find(|t| t.contains("подожженной")).unwrap();
+    app.item_text(cursed, false);
+    s.save(app, "5n-stone-suspect");
 }

@@ -1,8 +1,8 @@
 //! What happened since the player sat down: maps, time, levels and income.
 //!
 //! Maps and levels come from the log the game itself writes. It is read only
-//! with the player's consent, only while the tab is open, and only system
-//! lines are looked at: chat is skipped and nothing is stored or sent.
+//! with the player's consent, only when its tabs are open or a waystone or
+//! the stash is checked, and only system lines are looked at: chat is skipped and nothing is stored or sent.
 //!
 //! Times are local seconds, the way the log has them.
 
@@ -25,7 +25,7 @@ const BREAK: u64 = 30 * 60;
 /// Enough for dozens of hours of play; the file itself never stops growing.
 const TAIL: u64 = 8 * 1024 * 1024;
 /// Shorter visits are misclicks and boss doors, not map runs.
-const SHORT: u64 = 60;
+pub const SHORT: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Visit {
@@ -55,6 +55,14 @@ fn place(id: &str) -> Place {
     }
 }
 
+struct Death {
+    at: u64,
+    name: String,
+    /// Index of the visit. The order of lines decides: stepping out in the
+    /// same second must not move a death to the hideout.
+    visit: Option<usize>,
+}
+
 /// Everything the log says about the current session.
 #[derive(Default)]
 struct Log {
@@ -64,13 +72,15 @@ struct Log {
     closed: bool,
     visits: Vec<Visit>,
     levels: Vec<(u64, String, u32)>,
-    deaths: Vec<(u64, String)>,
+    deaths: Vec<Death>,
     /// The game announces everyone who comes and goes, except the player.
     others: HashSet<String>,
 }
 
 impl Log {
     fn line(&mut self, line: &str) {
+        // The game ends lines with "\r\n".
+        let line = line.trim_end();
         let Some(stamp) = line.get(..19).filter(|s| stamped(s)) else {
             return;
         };
@@ -109,9 +119,6 @@ impl Log {
             && now.saturating_sub(last) > BREAK
         {
             self.start = Some(now);
-            self.visits.clear();
-            self.levels.clear();
-            self.deaths.clear();
         }
     }
 
@@ -156,7 +163,11 @@ impl Log {
         } else if starts(&["был повержен", "была повержена", "has been slain"])
         {
             if let Some(t) = seconds(stamp) {
-                self.deaths.push((t, name.to_owned()));
+                self.deaths.push(Death {
+                    at: t,
+                    name: name.to_owned(),
+                    visit: self.visits.len().checked_sub(1),
+                });
             }
         } else if what.starts_with('(')
             && let Some((_, after)) = what.split_once(") ")
@@ -166,6 +177,59 @@ impl Log {
         {
             self.levels.push((t, name.to_owned(), level));
         }
+    }
+
+    fn mine(&self, name: &str) -> bool {
+        !self.others.contains(name)
+    }
+
+    /// Own deaths and where they happened.
+    fn my_deaths(&self) -> impl Iterator<Item = (u64, Option<&Visit>)> {
+        self.deaths
+            .iter()
+            .filter(|d| self.mine(&d.name))
+            .map(|d| (d.at, d.visit.map(|i| &self.visits[i])))
+    }
+
+    /// Every map in the log, earlier sessions included.
+    fn map_runs(&self, now: u64) -> Vec<MapRun> {
+        let end = self.end(now);
+        let mut runs: Vec<MapRun> = vec![];
+        let mut home = None;
+        for v in &self.visits {
+            if place(&v.id) != Place::Map {
+                home = (place(&v.id) == Place::Safe).then(|| home.unwrap_or(v.from));
+                continue;
+            }
+            let time = v.to.unwrap_or(end).saturating_sub(v.from);
+            let open = v.to.is_none() && end >= now;
+            let came_from = home.take();
+            let same = |r: &&mut MapRun| r.id == v.id && r.seed == v.seed;
+            if let Some(r) = runs.iter_mut().find(same) {
+                r.time += time;
+                r.now = open;
+                continue;
+            }
+            runs.push(MapRun {
+                id: v.id.clone(),
+                seed: v.seed.clone(),
+                name: if v.name.is_empty() { &v.id } else { &v.name }.clone(),
+                level: v.level,
+                from: v.from,
+                home: came_from.unwrap_or(v.from),
+                time,
+                deaths: 0,
+                now: open,
+            });
+        }
+        for (_, v) in self.my_deaths() {
+            if let Some(v) = v
+                && let Some(r) = runs.iter_mut().find(|r| r.id == v.id && r.seed == v.seed)
+            {
+                r.deaths += 1;
+            }
+        }
+        runs
     }
 
     /// When the session ended, or `now` if it is still going on.
@@ -207,6 +271,7 @@ impl Log {
                             level: v.level,
                             from,
                             time: 0,
+                            deaths: 0,
                             now: false,
                         });
                         seeds.len() - 1
@@ -216,17 +281,18 @@ impl Log {
                 }
             }
         }
+        for (_, v) in self.my_deaths().filter(|d| d.0 >= start) {
+            s.deaths += 1;
+            let key = v.map(|v| (v.id.as_str(), v.seed.as_str()));
+            if let Some(i) = seeds.iter().position(|k| Some(*k) == key) {
+                s.runs[i].deaths += 1;
+            }
+        }
         s.runs.retain(|r| r.now || r.time >= SHORT);
-        let mine = |name: &String| !self.others.contains(name);
-        s.deaths = self
-            .deaths
-            .iter()
-            .filter(|(t, n)| *t >= start && mine(n))
-            .count();
         for (t, name, level) in self
             .levels
             .iter()
-            .filter(|(t, n, _)| *t >= start && mine(n))
+            .filter(|(t, n, _)| *t >= start && self.mine(n))
         {
             match s.levels.iter_mut().find(|l| l.name == *name) {
                 Some(l) => (l.to, l.at) = (*level, *t),
@@ -254,7 +320,23 @@ pub struct Run {
     pub level: u32,
     pub from: u64,
     pub time: u64,
+    pub deaths: u32,
     /// The player is there right now.
+    pub now: bool,
+}
+
+/// One map whatever session it belongs to.
+#[derive(Debug, PartialEq)]
+pub struct MapRun {
+    pub id: String,
+    pub seed: String,
+    pub name: String,
+    pub level: u32,
+    pub from: u64,
+    /// In the hideout or a town since then, up to entering the map.
+    pub home: u64,
+    pub time: u64,
+    pub deaths: u32,
     pub now: bool,
 }
 
@@ -359,13 +441,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Picks up what the game has written since the last time.
-    pub fn refresh(&mut self, game_dir: &str) {
+    /// Picks up what the game has written since the last time. False if that
+    /// was a moment ago.
+    pub fn refresh(&mut self, game_dir: &str) -> bool {
         if self
             .read
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
         {
-            return;
+            return false;
         }
         self.read = Some(Instant::now());
         let path = Path::new(game_dir).join("logs").join("Client.txt");
@@ -375,6 +458,7 @@ impl Session {
             self.log = Log::default();
         }
         self.error = self.append().err().map(|e| e.to_string());
+        true
     }
 
     fn append(&mut self) -> io::Result<()> {
@@ -397,6 +481,10 @@ impl Session {
         }
         self.offset = from + whole as u64;
         Ok(())
+    }
+
+    pub fn map_runs(&self) -> Vec<MapRun> {
+        self.log.map_runs(local_now())
     }
 
     pub fn stats(&self) -> Option<Stats> {
@@ -461,7 +549,7 @@ mod tests {
     fn log(lines: &str) -> Log {
         let mut l = Log::default();
         for s in lines.lines() {
-            l.line(s.trim_start());
+            l.line(&format!("{}\r", s.trim_start()));
         }
         l
     }
@@ -509,6 +597,7 @@ mod tests {
             (1, Some(360), Some(360))
         );
         assert_eq!(s.deaths, 1);
+        assert_eq!((s.runs[0].deaths, s.runs[1].deaths), (1, 0));
         let up = Levels {
             name: "Герой".into(),
             from: 79,
@@ -549,6 +638,40 @@ mod tests {
         let s = l.stats(0, at("08:29:00")).unwrap();
         assert_eq!(s.total, 25 * 60);
         assert!(!s.runs[1].now);
+    }
+
+    #[test]
+    fn every_map_is_listed_with_its_deaths() {
+        let l = log(&format!(
+            "{EVENING}
+            2026/12/25 08:23:00 1 a [INFO Client 2] : Герой был повержен.
+            2026/12/25 08:23:00 1 a [DEBUG Client 2] Generating level 65 area \"HideoutFelled\" with seed 1
+            2026/12/25 08:23:00 1 a [INFO Client 2] : Друг был повержен.
+            2026/12/26 10:00:00 ***** LOG FILE OPENING *****
+            2026/12/26 10:01:00 1 a [DEBUG Client 2] Generating level 65 area \"HideoutFelled\" with seed 1
+            2026/12/26 10:05:00 1 a [DEBUG Client 2] Generating level 79 area \"MapMesa\" with seed 8"
+        ));
+        let now = seconds("2026/12/26 10:06:00").unwrap();
+        let runs = l.map_runs(now);
+        let short: Vec<_> = runs.iter().map(|r| (&*r.seed, r.deaths, r.now)).collect();
+        assert_eq!(
+            short,
+            [
+                ("777", 1, false),
+                ("5", 0, false),
+                ("6", 1, false),
+                ("8", 0, true)
+            ]
+        );
+        assert_eq!(
+            (runs[0].from, runs[0].home),
+            (at("08:10:00"), at("08:01:00"))
+        );
+        // Straight from the trial, not from the hideout.
+        assert_eq!(runs[2].home, runs[2].from);
+        // Yesterday's maps stay in the list and out of today's session.
+        let s = l.stats(0, now).unwrap();
+        assert_eq!((s.runs.len(), s.deaths, s.levels.len()), (1, 0, 0));
     }
 
     fn shot(time: u64, counts: &[(&str, u32)]) -> Shot {

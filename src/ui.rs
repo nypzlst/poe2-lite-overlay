@@ -12,6 +12,7 @@ use crate::app::{Action, App, Look, Tab, Update};
 use crate::config::Slot;
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
+use crate::killers::Stone;
 use crate::maps::{self, Danger};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
@@ -1016,6 +1017,15 @@ fn waystone(ui: &mut Ui, app: &mut App, it: &Item) {
     };
     ui.add_space(4.0);
     ui.label(strong(title, 18.0).color(color));
+    if app.cfg.read_log {
+        for (f, _) in &app.diary.verdict().suspects {
+            let here = of.iter().any(|d| d.id == f.danger.id);
+            if here && !maps::is_marked(&app.cfg.dangers, &f.danger) {
+                let t = format!("Под подозрением: {}", f.danger.text);
+                ui.label(RichText::new(t).size(13.0).color(GOLD));
+            }
+        }
+    }
     for (m, d) in it.mods.iter().zip(of) {
         let text = crate::text::without_ranges(&m.text).replace('\n', " ");
         danger_row(ui, app, d, &text);
@@ -1025,7 +1035,131 @@ fn waystone(ui: &mut Ui, app: &mut App, it: &Item) {
         let facts: Vec<String> = facts.map(|(n, v)| format!("{n}: {v}")).collect();
         ui.label(small(facts.join("  ·  ")));
     }
+    if app.cfg.read_log {
+        ui.label(small(
+            "Если ты сейчас в убежище, следующая карта запишется с этим камнем.",
+        ));
+    }
     ui.add_space(4.0);
+}
+
+/// Deaths next to modifiers. It says "suspicion", never "guilty": a dozen
+/// maps prove nothing, and the player should see the numbers behind it.
+fn killers(ui: &mut Ui, app: &mut App) {
+    section(ui, "Что меня убивает", None);
+    if !app.cfg.read_log {
+        ui.label("Программа сопоставит смерти на картах со свойствами камней.");
+        ui.label(small(LOG_USE));
+        if ui.button("Включить").clicked() {
+            app.cfg.read_log = true;
+            app.actions.push(Action::Apply);
+        }
+        return;
+    }
+    app.refresh_session();
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs(10));
+    if app.diary.runs.is_empty() {
+        ui.label(small(format!(
+            "Нажми {} на камне в убежище перед тем, как открыть им карту. Программа запомнит \
+             его свойства и твои смерти на этой карте.",
+            app.cfg.price.label()
+        )));
+        return;
+    }
+    let v = app.diary.verdict();
+    ui.label(format!(
+        "Карт с известным камнем: {}, со смертью: {}",
+        v.maps, v.died
+    ));
+    for (f, chance) in &v.suspects {
+        ui.label(strong("Под подозрением", 14.0).color(GOLD));
+        danger_row(ui, app, f.danger.clone(), &f.danger.text);
+        let luck = (1.0 / chance).round();
+        let luck = if luck < 100.0 {
+            format!("в 1 случае из {luck}")
+        } else {
+            "реже чем в 1 случае из 100".into()
+        };
+        ui.label(small(format!(
+            "С ним умер на {} из {} карт, без него на {} из {}. Случайно так совпало бы {luck}.",
+            f.died, f.maps, f.other_died, f.other_maps
+        )));
+    }
+    if v.suspects.is_empty() {
+        ui.label(small(if v.maps < 50 {
+            "Рано судить: явного виновника видно карт за 50, неявного к 100."
+        } else {
+            "Явного виновника нет: разница пока похожа на случайность."
+        }));
+    }
+    let facts: Vec<_> = v.facts.iter().filter(|f| f.maps >= 3).take(4).collect();
+    if !facts.is_empty() {
+        ui.add_space(2.0);
+        ui.label(small(
+            "Чаще других были на картах, где ты умер (не доказательство):",
+        ));
+        for f in facts {
+            // Never cut short: "from fire" stands at the very end.
+            let t = format!("{} из {}  ·  {}", f.died, f.maps, f.danger.text);
+            ui.label(RichText::new(t).size(13.0));
+        }
+    }
+    egui::CollapsingHeader::new(RichText::new("Записанные карты").size(13.0))
+        .id_salt("recorded")
+        .show(ui, |ui| recorded(ui, app));
+}
+
+/// The log does not name the waystone, so the player can set it right.
+fn recorded(ui: &mut Ui, app: &mut App) {
+    const SHOW: usize = 20;
+    let name = |s: Option<&Stone>| match s {
+        None => "камень неизвестен".into(),
+        Some(s) => match &s.mods {
+            None => format!("{} · не опознан", s.title),
+            Some(m) => format!("{} · свойств: {}", s.title, m.len()),
+        },
+    };
+    let mut set = None;
+    for i in (0..app.diary.runs.len()).rev().take(SHOW) {
+        let r = &app.diary.runs[i];
+        row(ui, 20.0, rtl(), |ui| {
+            let deaths = match r.deaths {
+                0 if r.now => small("идёт").color(GOLD),
+                0 => small("без смертей"),
+                n => small(format!("смертей: {n}")).color(BAD),
+            };
+            cell(ui, 84.0, deaths);
+            cell(ui, 44.0, small(format!("ур. {}", r.level)));
+            ui.with_layout(ltr(), |ui| {
+                ui.add_sized(vec2(36.0, 18.0), Label::new(small(clock(r.from))));
+                ui.add(Label::new(RichText::new(&r.name).size(13.0)).truncate());
+            });
+        });
+        egui::ComboBox::from_id_salt(("stone", r.from))
+            .width(ui.available_width() - 8.0)
+            .selected_text(small(name(r.stone.as_ref())))
+            .show_ui(ui, |ui| {
+                let all = app.diary.choices(i).into_iter().map(Some);
+                for s in all.chain([None]) {
+                    let t = match &s {
+                        Some(s) => format!("{}  {}", clock(s.time), name(Some(s))),
+                        None => name(None),
+                    };
+                    if ui.selectable_label(r.stone == s, t).clicked() {
+                        set = Some((i, s));
+                    }
+                }
+            });
+    }
+    if let Some((i, s)) = set {
+        app.diary.assign(i, s);
+        app.save_diary();
+    }
+    if ui.button("Стереть и начать заново").clicked() {
+        app.diary.clear();
+        app.save_diary();
+    }
 }
 
 /// Search strings are worth keeping: the list changes far less often than
@@ -1090,6 +1224,8 @@ fn dangers(ui: &mut Ui, app: &mut App) {
         .max_height(ui.available_height())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            killers(ui, app);
+            ui.add_space(8.0);
             let known: Vec<Danger> = maps::known().collect();
             let mut rest = known.iter();
             for (title, mods) in maps::GROUPS {
@@ -1122,8 +1258,8 @@ fn dangers(ui: &mut Ui, app: &mut App) {
 // ---------------------------------------------------------------- session
 
 const LOG_USE: &str = "Программа берёт из журнала игры (logs\\Client.txt) карты, время, уровни и \
-смерти. Чат пропускается. Журнал читается, только когда открыта вкладка «Сессия» или считается \
-стеш, и никуда не отправляется.";
+смерти. Чат пропускается. Журнал читается, только когда открыта вкладка «Сессия» или «Карты», \
+проверяется путевой камень или считается стеш, и никуда не отправляется.";
 
 /// `5:45`, or `1 ч 12 мин` when seconds no longer matter.
 fn span(s: u64) -> String {
@@ -1282,6 +1418,10 @@ fn session_stats(ui: &mut Ui, s: &Stats) {
                 RichText::new(span(r.time)).size(13.0).color(color),
             );
             cell(ui, 44.0, small(format!("ур. {}", r.level)));
+            if r.deaths > 0 {
+                let t = format!("смертей: {}", r.deaths);
+                cell(ui, 72.0, small(t).color(BAD));
+            }
             ui.with_layout(ltr(), |ui| {
                 ui.add_sized(vec2(36.0, 18.0), Label::new(small(clock(r.from))));
                 let name = RichText::new(&r.name).size(13.0).color(color);

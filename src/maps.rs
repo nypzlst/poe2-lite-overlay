@@ -141,7 +141,7 @@ pub fn known() -> impl Iterator<Item = Danger> {
     })
 }
 
-fn masked(t: &str) -> String {
+pub(crate) fn masked(t: &str) -> String {
     let mut out = String::new();
     for c in text::without_ranges(t).chars() {
         if !c.is_ascii_digit() {

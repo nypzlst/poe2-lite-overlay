@@ -12,9 +12,11 @@ use crate::config::{Config, Slot};
 use crate::http::Client;
 use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
+use crate::killers::{AREA, Diary, Stone};
+use crate::maps::Danger;
 use crate::ninja::Rates;
 use crate::query::Search;
-use crate::session::Session;
+use crate::session::{Session, local_now};
 use crate::stash::{Kept, Price, Shot, Stash};
 use crate::statdb::Db;
 use crate::store;
@@ -121,6 +123,7 @@ pub struct App {
     pub note: Option<String>,
     pub stash: Stash,
     pub session: Session,
+    pub diary: Diary,
     pub icons: Icons,
     pub update: Update,
     update_time: Option<Instant>,
@@ -175,6 +178,7 @@ impl App {
             note: None,
             stash,
             session: store::load("session.json").unwrap_or_default(),
+            diary: store::load("maps.json").unwrap_or_default(),
             icons,
             update: Update::Unknown,
             update_time: None,
@@ -349,6 +353,9 @@ impl App {
         // Waystones are looked through by the dozen, mostly for their
         // modifiers: that must not eat up the site's limit of searches.
         let is_waystone = item.is_waystone();
+        if is_waystone {
+            self.remember_waystone(&item);
+        }
         let search = Search::new(&item, self.cfg.min_percent);
         self.check = Some(Check {
             id: self.next_id,
@@ -488,9 +495,34 @@ impl App {
 
     /// Reads the game's log, if the player agreed to that.
     pub fn refresh_session(&mut self) {
-        if self.cfg.read_log && !self.cfg.game_dir.is_empty() {
-            self.session.refresh(&self.cfg.game_dir);
+        if self.cfg.read_log
+            && !self.cfg.game_dir.is_empty()
+            && self.session.refresh(&self.cfg.game_dir)
+            && self.diary.follow(self.session.map_runs())
+        {
+            self.save_diary();
         }
+    }
+
+    /// The next map is most likely opened with it.
+    fn remember_waystone(&mut self, it: &Item) {
+        let Some(tier) = it.waystone_tier.filter(|_| self.cfg.read_log) else {
+            return;
+        };
+        // Maps played before this check must not get this waystone.
+        self.refresh_session();
+        let mods = it.mods.iter().map(Danger::of).collect();
+        self.diary.check(Stone {
+            time: local_now(),
+            title: it.name.as_ref().unwrap_or(&it.base).clone(),
+            level: tier + AREA,
+            mods: (!it.unidentified).then_some(mods),
+        });
+        self.save_diary();
+    }
+
+    pub fn save_diary(&self) {
+        let _ = store::save("maps.json", &self.diary);
     }
 
     pub fn save_session(&self) {
