@@ -1,0 +1,2 @@
+# Sample texts are split by empty lines, so line ends must not change.
+* text=auto eol=lf
