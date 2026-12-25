@@ -303,14 +303,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         for a in after {
             match a {
                 After::Drag => {
+                    let from = corner(hwnd);
                     ReleaseCapture();
+                    // Comes back when the button is released.
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    let to = corner(hwnd).filter(|to| from != Some(*to));
                     PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
                     HOST.with(|h| {
                         if let Ok(mut h) = h.try_borrow_mut()
-                            && let Some(h) = h.as_mut()
+                            && let Some((h, to)) = h.as_mut().zip(to)
                         {
-                            h.dropped();
+                            h.dropped(to);
                         }
                     });
                 }
@@ -998,18 +1001,19 @@ impl Host {
     }
 
     /// The player has let go of the window: it opens here from now on.
-    fn dropped(&mut self) {
-        let mut r: RECT = unsafe { zeroed() };
-        if !self.visible || unsafe { GetWindowRect(self.hwnd, &mut r) } == 0 {
-            return;
-        }
-        let at = (r.left, r.top);
-        if at == self.origin {
+    fn dropped(&mut self, at: (i32, i32)) {
+        if !self.visible {
             return;
         }
         self.origin = at;
         if !on_screen(at, self.surface.w, self.scale) {
             // Its title must stay within reach.
+            let r = RECT {
+                left: at.0,
+                top: at.1,
+                right: at.0 + self.surface.w,
+                bottom: at.1 + self.surface.h,
+            };
             self.origin.1 = monitor(&r).map_or(0, |m| at.1.max(m.top));
             self.present();
         }
@@ -1084,6 +1088,11 @@ impl Host {
             self.origin = (r.left, r.top);
         }
     }
+}
+
+fn corner(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut r: RECT = unsafe { zeroed() };
+    (unsafe { GetWindowRect(hwnd, &mut r) } != 0).then_some((r.left, r.top))
 }
 
 /// The monitor that shows most of it, or the nearest one.
