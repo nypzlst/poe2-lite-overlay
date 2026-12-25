@@ -338,6 +338,15 @@ fn trades(s: &mut Shot, app: &mut App) {
     ]);
     app.follow_deals();
     s.save(app, "3d-deal-maybe");
+    let button = app.nap.spots[1].center();
+    let t = Instant::now();
+    for i in 0..=2 {
+        app.nap.mouse(button, false, t + Duration::from_secs(i));
+    }
+    s.save(app, "3f-deal-waking");
+    app.nap.mouse(button, false, t + Duration::from_secs(3));
+    assert!(app.nap.awake);
+    s.save(app, "3g-deal-awake");
     app.small = false;
     app.tab = Tab::Price;
     s.save(app, "3c-deals-panel");

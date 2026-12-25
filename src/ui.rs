@@ -31,6 +31,8 @@ use crate::wear::{self, Answer};
 
 /// Panel width in points; the height follows the content up to a limit.
 pub const WIDTH: f32 = 440.0;
+/// The window with trade requests lies over the game all the time.
+pub const NARROW: f32 = 300.0;
 
 const BG: Color32 = Color32::from_rgb(17, 16, 14);
 const PANEL: Color32 = Color32::from_rgb(28, 26, 23);
@@ -250,6 +252,12 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
         .stroke(Stroke::new(1.0_f32, LINE))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12));
+    let see_through = |c: Color32| c.gamma_multiply(if app.nap.awake { 0.85 } else { 0.4 });
+    let narrow = Frame::new()
+        .fill(see_through(BG))
+        .stroke(Stroke::new(1.0_f32, see_through(LINE)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8));
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ctx, |ui| {
@@ -259,12 +267,17 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
             if all.drag_started_by(egui::PointerButton::Primary) {
                 app.actions.push(Action::Drag);
             }
+            if app.small {
+                let r = narrow.show(ui, |ui| {
+                    ui.set_width(NARROW - 18.0);
+                    deals(ui, app);
+                });
+                app.nap.area = r.response.rect;
+                return;
+            }
             outer.show(ui, |ui| {
                 ui.set_width(WIDTH - 26.0);
                 ui.set_max_height(max_height - 26.0);
-                if app.small {
-                    return deals(ui, app);
-                }
                 header(ui, app);
                 ui.add_space(2.0);
                 deals_line(ui, app);
@@ -360,7 +373,8 @@ fn header(ui: &mut Ui, app: &mut App) {
 
 const DEAL_USE: &str = "Пишешь продавцу, и появляется окошко: что и у кого покупаешь, за \
 сколько и сколько уже ждёшь. Когда хотят купить у тебя, оно тоже появится. Для этого программа следит за журналом игры и из чата \
-берёт только запросы на обмен. Ничего не хранит и не отправляет.";
+берёт только запросы на обмен. Ничего не хранит и не отправляет. Клики проходят сквозь окошко, пока \
+не подержишь мышь на его кнопках 3 секунды.";
 /// The rest waits until there is room.
 const DEALS: usize = 4;
 
@@ -401,14 +415,25 @@ fn deals_line(ui: &mut Ui, app: &mut App) {
 fn deals(ui: &mut Ui, app: &mut App) {
     let now = crate::session::local_now();
     let (mut pressed, mut closed) = (None, None);
+    let mut spots = vec![];
+    let awake = app.nap.awake;
+    ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+    ui.spacing_mut().button_padding = vec2(7.0, 1.0);
+    ui.spacing_mut().interact_size.y = 18.0;
+    if !awake {
+        let w = &mut ui.visuals_mut().widgets.inactive;
+        w.weak_bg_fill = w.weak_bg_fill.gamma_multiply(0.5);
+    }
     for (n, d) in app.deals.list.iter().take(DEALS).enumerate() {
         if n > 0 {
             ui.separator();
         }
         ui.push_id(d.id, |ui| {
-            row(ui, 20.0, rtl(), |ui| {
-                let x = egui::Button::new(strong("×", 18.0)).frame(false);
-                if ui.add(x).on_hover_text("Убрать").clicked() {
+            row(ui, 18.0, rtl(), |ui| {
+                let x = egui::Button::new(strong("×", 16.0)).frame(false);
+                let x = ui.add(x).on_hover_text("Убрать");
+                spots.push(x.rect);
+                if x.clicked() {
                     closed = Some(d.id);
                 }
                 let time = span(d.done.unwrap_or(now).saturating_sub(d.since));
@@ -420,16 +445,17 @@ fn deals(ui: &mut Ui, app: &mut App) {
                     } else {
                         "ждёшь"
                     };
-                    ui.label(strong(format!("{what} {time}"), 14.0));
+                    ui.label(strong(format!("{what} {time}"), 13.0));
                 }
                 ui.with_layout(ltr(), |ui| {
                     let who = &d.ask.who;
                     let t = if d.ask.incoming {
-                        format!("{who} покупает у тебя")
+                        format!("{who} покупает")
                     } else {
-                        format!("Ты покупаешь у {who}")
+                        format!("У {who}")
                     };
-                    ui.add(Label::new(RichText::new(t).color(GOLD)).truncate());
+                    let t = RichText::new(t).size(13.0).color(GOLD);
+                    ui.add(Label::new(t).truncate());
                 });
             });
             deal(ui, app, d);
@@ -443,19 +469,25 @@ fn deals(ui: &mut Ui, app: &mut App) {
                     let Some(line) = d.command(step) else {
                         continue;
                     };
+                    let name = RichText::new(name).size(12.0);
                     let b = egui::Button::new(name).selected(d.step == Some(step));
                     let b = ui.add(b);
+                    // The gaps between them count as well.
+                    spots.push(b.rect.expand(4.0));
                     if b.on_hover_text(format!("Напишет в чат: {line}")).clicked() {
                         pressed = Some((d.id, step));
                     }
                 }
-                if d.done.is_some() {
-                    ui.colored_label(GOOD, "Сделка совершена");
+                let (color, t) = if d.done.is_some() {
+                    (GOOD, "Готово")
                 } else if d.here {
-                    ui.colored_label(GOOD, "Уже здесь");
+                    (GOOD, "Уже здесь")
                 } else if d.maybe {
-                    ui.colored_label(GOLD, "Уже куплено? Закрой ×");
-                }
+                    (GOLD, "Уже куплено? Закрой ×")
+                } else {
+                    return;
+                };
+                ui.add(Label::new(RichText::new(t).size(12.0).color(color)).truncate());
             });
         });
     }
@@ -464,6 +496,14 @@ fn deals(ui: &mut Ui, app: &mut App) {
         ui.separator();
         ui.label(small(format!("Ещё запросов: {more}")));
     }
+    // Shows that something is going to happen if the mouse stays.
+    if !awake && app.nap.rest > 0.0 {
+        let r = ui.min_rect();
+        let to = r.left() + r.width() * app.nap.rest;
+        let line = Stroke::new(2.0_f32, GOLD);
+        ui.painter().hline(r.left()..=to, r.bottom() + 4.0, line);
+    }
+    app.nap.spots = spots;
     if let Some((id, step)) = pressed {
         app.deal_step(id, step);
     }
@@ -474,31 +514,26 @@ fn deals(ui: &mut Ui, app: &mut App) {
 
 fn deal(ui: &mut Ui, app: &App, d: &Deal) {
     let ask = &d.ask;
-    let name = ui.add(Label::new(strong(&ask.item, 15.0)).truncate());
-    name.on_hover_text(&ask.item);
-    ui.horizontal(|ui| {
-        match &ask.price {
-            Some((n, id)) => {
-                icon(ui, app.art(), id, 20.0);
-                let name = currency(id, app.db.as_deref());
-                ui.label(strong(format!("{} {name}", num(*n)), 15.0).color(GOLD));
-            }
-            None => {
-                ui.label("цена не указана");
-            }
+    row(ui, 18.0, rtl(), |ui| {
+        if let Some((n, id)) = &ask.price {
+            let name = currency(id, app.db.as_deref());
+            ui.label(strong(format!("{} {name}", num(*n)), 13.0).color(GOLD));
+            icon(ui, app.art(), id, 16.0);
         }
-        if ask.incoming
-            && let Some((tab, column, row)) = &ask.place
-        {
-            let t = format!("«{tab}», {column} столбец, {row} ряд");
-            ui.add(Label::new(t).truncate());
-        }
+        ui.with_layout(ltr(), |ui| {
+            let name = ui.add(Label::new(strong(&ask.item, 13.0)).truncate());
+            name.on_hover_text(&ask.item);
+        });
     });
-    if !ask.extra.is_empty() {
-        ui.add(Label::new(small(&ask.extra)).wrap());
+    if ask.incoming
+        && let Some((tab, column, row)) = &ask.place
+    {
+        let t = format!("«{tab}», {column} столбец, {row} ряд");
+        ui.add(Label::new(RichText::new(t).size(12.0)).truncate());
     }
-    if d.times > 1 {
-        ui.label(small(format!("Сообщений: {}", d.times)));
+    if !ask.extra.is_empty() {
+        ui.add(Label::new(small(&ask.extra)).truncate())
+            .on_hover_text(&ask.extra);
     }
 }
 

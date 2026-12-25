@@ -18,6 +18,7 @@ use crate::killers::{AREA, Diary, Stone};
 use crate::lang::Lang;
 use crate::maps::{self, Danger};
 use crate::names::Names;
+use crate::nap::Nap;
 use crate::ninja::Rates;
 use crate::pictures::{self, Book};
 use crate::query::Search;
@@ -146,6 +147,7 @@ pub struct App {
     pub deals: Deals,
     /// Only the trade requests are on the screen, without the panel.
     pub small: bool,
+    pub nap: Nap,
     pub diary: Diary,
     pub guide: Shelf,
     pub wardrobe: Wardrobe,
@@ -222,6 +224,7 @@ impl App {
             session: session.upgraded(),
             deals: Deals::default(),
             small: false,
+            nap: Nap::default(),
             diary: store::load("maps.json").unwrap_or_default(),
             guide: Shelf::load(),
             wardrobe: Wardrobe::load(),

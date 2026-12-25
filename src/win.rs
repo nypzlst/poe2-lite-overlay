@@ -61,6 +61,7 @@ const TIMER_COPY: usize = 2;
 const TIMER_RELEASE: usize = 3;
 const TIMER_DEALS: usize = 4;
 const TIMER_CHAT: usize = 5;
+const TIMER_NAP: usize = 6;
 const HOTKEY_ESC: i32 = 100;
 /// Clipboard text of an item never comes near this.
 const MAX_CLIP: usize = 64 * 1024;
@@ -444,6 +445,7 @@ impl Host {
                 self.repaint(after);
             }
             WM_TIMER if w == TIMER_CHAT => self.chat_step(),
+            WM_TIMER if w == TIMER_NAP => self.watch_mouse(after),
             WM_TIMER if w == TIMER_DEALS => {
                 let news = self.app.follow_deals();
                 if !self.visible && news && !self.app.deals.list.is_empty() {
@@ -980,6 +982,15 @@ impl Host {
 
     fn appear(&mut self, after: &mut Vec<After>) {
         self.visible = true;
+        self.app.nap.sleep();
+        unsafe {
+            set_style(self.hwnd, WS_EX_TRANSPARENT, self.app.small);
+            if self.app.small {
+                SetTimer(self.hwnd, TIMER_NAP, 100, None);
+            } else {
+                KillTimer(self.hwnd, TIMER_NAP);
+            }
+        }
         self.set_esc();
         // A visible window counts as dragged if it stands anywhere else.
         let (x, y) = self.origin;
@@ -990,6 +1001,44 @@ impl Host {
         self.present();
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// A sleeping window gets no mouse messages, so it has to look by itself
+    /// where the mouse is. This only decides who gets the clicks.
+    fn watch_mouse(&mut self, after: &mut Vec<After>) {
+        if !self.visible || !self.app.small {
+            unsafe { KillTimer(self.hwnd, TIMER_NAP) };
+            return;
+        }
+        let mut p: POINT = unsafe { zeroed() };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return;
+        }
+        let at = self.to_ui(((p.x - self.origin.0) as f32, (p.y - self.origin.1) as f32));
+        let down = |k: &VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(*k)) < 0 };
+        let held = [VK_LBUTTON, VK_RBUTTON].iter().any(down);
+        let was = self.app.nap.awake;
+        if self.app.nap.mouse(at, held, Instant::now()) {
+            let awake = self.app.nap.awake;
+            if was != awake {
+                unsafe { set_style(self.hwnd, WS_EX_TRANSPARENT, !awake) };
+            }
+            if was && !awake {
+                self.tracking = false;
+                self.pointer = pos2(-1.0, -1.0);
+                self.events.push(Event::PointerGone);
+            }
+            self.repaint(after);
+        }
+    }
+
+    /// The part of the surface that something is drawn on.
+    fn width(&self) -> i32 {
+        if self.app.small {
+            ((ui::NARROW * self.scale).ceil() as i32).min(self.surface.w)
+        } else {
+            self.surface.w
         }
     }
 
@@ -1010,13 +1059,14 @@ impl Host {
     /// may be read from the screen for it.
     fn show_deals(&mut self, after: &mut Vec<After>) {
         let (x, y, w, h) = self.game_rect().unwrap_or_else(work_area);
-        let (scale, pw) = self.fit(h);
+        let (scale, _) = self.fit(h);
+        self.app.small = true;
         // Between the stash and the inventory, both may be open.
+        let pw = self.width();
         let middle = (x + (w - pw) / 2, y + h / 10);
         let kept = self.app.cfg.deals_place;
         let kept = kept.filter(|p| on_screen(*p, pw, scale));
         self.origin = kept.unwrap_or(middle);
-        self.app.small = true;
         self.events.clear();
         self.let_go();
         self.appear(after);
@@ -1173,12 +1223,13 @@ impl Host {
             return;
         }
         self.origin = at;
-        if !on_screen(at, self.surface.w, self.scale) {
+        let width = self.width();
+        if !on_screen(at, width, self.scale) {
             // Its title must stay within reach.
             let r = RECT {
                 left: at.0,
                 top: at.1,
-                right: at.0 + self.surface.w,
+                right: at.0 + width,
                 bottom: at.1 + self.surface.h,
             };
             self.origin.1 = monitor(&r).map_or(0, |m| at.1.max(m.top));
@@ -1347,14 +1398,15 @@ fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
 }
 
 unsafe fn set_activatable(hwnd: HWND, on: bool) {
+    unsafe { set_style(hwnd, WS_EX_NOACTIVATE, !on) }
+}
+
+unsafe fn set_style(hwnd: HWND, flag: WINDOW_EX_STYLE, on: bool) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let flag = WS_EX_NOACTIVATE as isize;
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            if on { style & !flag } else { style | flag },
-        );
+        let flag = flag as isize;
+        let new = if on { style | flag } else { style & !flag };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
     }
 }
 

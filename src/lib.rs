@@ -9,6 +9,7 @@ pub mod killers;
 pub mod lang;
 pub mod maps;
 pub mod names;
+pub mod nap;
 pub mod ninja;
 pub mod pictures;
 pub mod query;
