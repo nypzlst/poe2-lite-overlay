@@ -1,4 +1,4 @@
-//! Russian names for what guide files call by internal ids or in English.
+//! Names in the language of the game for what guide files call by internal ids or in English.
 //!
 //! The names come from the game's own data, published by the repoe-fork
 //! project, and from the trade site. They are loaded when the player opens a
@@ -10,12 +10,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::http::Client;
+use crate::lang::Lang;
 use crate::statdb::{Groups, RawStat};
 use crate::{store, text, trade};
 
-const FILE: &str = "names.json";
+const FILE: &str = "names";
 const DATA: &str = "repoe-fork.github.io";
-const SITE: &str = "www.pathofexile.com";
 const WEEK: u64 = 7 * 24 * 3600;
 const HOUR: u64 = 3600;
 
@@ -51,7 +51,7 @@ pub struct Names {
     pub mods: HashMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Thing {
     #[serde(default)]
     name: Option<String>,
@@ -82,8 +82,8 @@ pub fn tail(id: &str) -> &str {
 impl Names {
     /// What an earlier start has left, if it is still good enough. A gem it
     /// does not know means that the game has been updated since.
-    pub fn kept<'a>(gems: impl IntoIterator<Item = &'a str>) -> (Option<Self>, bool) {
-        let Some(n) = store::load::<Self>(FILE) else {
+    pub fn kept<'a>(lang: Lang, gems: impl IntoIterator<Item = &'a str>) -> (Option<Self>, bool) {
+        let Some(n) = store::load::<Self>(&lang.file(FILE)) else {
             return (None, false);
         };
         let fresh = n.fresh(gems, trade::now());
@@ -95,28 +95,36 @@ impl Names {
         age < HOUR || age < WEEK && gems.into_iter().all(|g| self.gems.contains_key(g))
     }
 
-    pub fn load(http: &Client) -> Result<Self, String> {
+    pub fn load(http: &Client, lang: Lang) -> Result<Self, String> {
         let data = |path: &str| format!("/poe2/{path}.min.json");
         let mut n = Self {
             time: trade::now(),
             ..Self::default()
         };
-        n.things(
-            get(http, DATA, &data("base_items"))?,
-            get(http, DATA, &data("Russian/base_items"))?,
-        );
-        n.named_items(
-            get(http, DATA, &data("uniques"))?,
-            get(http, DATA, &data("Russian/uniques"))?,
-        );
-        n.tree(get(
-            http,
-            DATA,
-            &data("Russian/passive_skill_trees/Default"),
-        )?);
-        let stats = "/api/trade2/data/stats";
-        n.modifiers(get(http, SITE, stats)?, get(http, trade::HOST, stats)?);
-        let _ = store::save(FILE, &n);
+        let own = |path: &str| match lang {
+            Lang::Ru => data(&format!("Russian/{path}")),
+            Lang::En => data(path),
+        };
+        for what in ["base_items", "uniques"] {
+            let en: HashMap<String, Thing> = get(http, DATA, &data(what))?;
+            let same = match lang {
+                Lang::Ru => get(http, DATA, &own(what))?,
+                Lang::En => en.clone(),
+            };
+            if what == "uniques" {
+                n.named_items(en, same);
+            } else {
+                n.things(en, same);
+            }
+        }
+        n.tree(get(http, DATA, &own("passive_skill_trees/Default"))?);
+        // Guides quote modifiers in English already.
+        if lang != Lang::En {
+            let stats = "/api/trade2/data/stats";
+            let en = get(http, Lang::En.host(), stats)?;
+            n.modifiers(en, get(http, lang.host(), stats)?);
+        }
+        let _ = store::save(&lang.file(FILE), &n);
         Ok(n)
     }
 

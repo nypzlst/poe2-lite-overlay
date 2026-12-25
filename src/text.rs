@@ -15,27 +15,26 @@ pub struct Line {
 }
 
 /// Notes the trade site appends to tell similar stats apart.
-pub const NOTES: [&str; 8] = [
-    "На предмете",
-    "Общее",
-    "Бижутерия",
-    "Доспехи",
-    "Оружие",
-    "Самоцвет",
-    "Оберег",
-    "Флакон",
+pub const NOTES: [(&str, &str); 8] = [
+    ("На предмете", "Local"),
+    ("Общее", "Global"),
+    ("Бижутерия", "Jewellery"),
+    ("Доспехи", "Armour"),
+    ("Оружие", "Weapons"),
+    ("Самоцвет", "Jewel"),
+    ("Оберег", "Charm"),
+    ("Флакон", "Flask"),
 ];
 
-/// Splits a trailing "(note)" off a trade-site stat text.
+/// Splits a trailing "(note)" off a trade-site stat text. Notes come out in
+/// English whatever the language.
 pub fn split_note(text: &str) -> (&str, Option<&'static str>) {
     let t = text.trim_end();
-    for note in NOTES {
-        if let Some(head) = t
-            .strip_suffix(')')
-            .and_then(|t| t.strip_suffix(note))
-            .and_then(|t| t.strip_suffix('('))
-        {
-            return (head.trim_end(), Some(note));
+    for (ru, en) in NOTES {
+        let bare = t.strip_suffix(')');
+        let bare = bare.and_then(|t| t.strip_suffix(ru).or_else(|| t.strip_suffix(en)));
+        if let Some(head) = bare.and_then(|t| t.strip_suffix('(')) {
+            return (head.trim_end(), Some(en));
         }
     }
     (t, None)
@@ -83,8 +82,11 @@ fn range(c: &[char], i: usize) -> Option<((f64, f64), usize)> {
     (c.get(i) == Some(&')')).then_some(((a.min(b), a.max(b)), i + 1))
 }
 
+pub const ONE_MORE: (&str, &str) = ("an additional ", "1 additional ");
+
 pub fn parse_line(text: &str) -> Line {
-    let c: Vec<char> = text.chars().collect();
+    // The English game counts "an additional arrow, 2 additional arrows".
+    let c: Vec<char> = text.replace(ONE_MORE.0, ONE_MORE.1).chars().collect();
     let mut key = String::with_capacity(text.len());
     let mut rolls = Vec::new();
     let mut i = 0;
@@ -175,14 +177,15 @@ pub fn name_key(s: &str) -> String {
     tidy(s)
 }
 
-/// Key with word endings cut off, so "ячейки" and "ячейку" agree.
+/// Key with word endings cut off, so "ячейки" and "ячейку", "slot" and
+/// "slots" agree.
 pub fn stem(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     for w in key.split(' ') {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.extend(w.chars().take(5));
+        out.extend(w.trim_end_matches('s').chars().take(5));
     }
     out
 }
@@ -268,7 +271,7 @@ mod tests {
         );
         assert_eq!(
             split_note("# к броне (На предмете)"),
-            ("# к броне", Some("На предмете"))
+            ("# к броне", Some("Local"))
         );
         assert_eq!(split_note("# к броне"), ("# к броне", None));
     }

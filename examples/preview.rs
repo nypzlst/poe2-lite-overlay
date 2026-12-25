@@ -7,6 +7,7 @@ use poe2_lite_overlay::app::{App, Look, Tab, Update};
 use poe2_lite_overlay::guide::{Folders, Shelf};
 use poe2_lite_overlay::item;
 use poe2_lite_overlay::killers::{Diary, Stone};
+use poe2_lite_overlay::lang::Lang;
 use poe2_lite_overlay::maps::{self, Danger};
 use poe2_lite_overlay::raster::{Canvas, Painter};
 use poe2_lite_overlay::session::MapRun;
@@ -299,7 +300,7 @@ fn waystones(s: &mut Shot, app: &mut App) {
         "Слабостью",
         "максимум",
     ];
-    for d in maps::known().filter(|d| hard.iter().any(|h| d.text.contains(h))) {
+    for d in maps::known(Lang::Ru).filter(|d| hard.iter().any(|h| d.text.contains(h))) {
         maps::toggle(&mut app.cfg.dangers, d);
     }
     app.item_text(stones[0], false);

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::lang::Lang;
 use crate::text::{self, Line, Roll};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,6 +88,7 @@ pub struct StatMatch {
 
 #[derive(Default)]
 pub struct Db {
+    pub lang: Lang,
     stats: Vec<Stat>,
     by_key: HashMap<String, Vec<u32>>,
     by_stem: HashMap<String, Vec<u32>>,
@@ -101,7 +103,9 @@ pub struct Db {
 }
 
 /// Words that flip the sign of a stat: the site stores only one form.
-const OPPOSITES: [(&str, &str); 4] = [
+const OPPOSITES: [(&str, &str); 6] = [
+    (" reduced ", " increased "),
+    (" less ", " more "),
     ("уменьшение", "увеличение"),
     ("снижение", "повышение"),
     ("понижение", "повышение"),
@@ -303,6 +307,7 @@ impl Db {
 fn slots(body: &str) -> Vec<Option<f64>> {
     // `#` is swapped for an improbable number so both keep their order.
     const MARK: f64 = 987_654_321.0;
+    let body = body.replace(text::ONE_MORE.0, "# additional ");
     text::parse_line(&body.replace("+#", "#").replace('#', "987654321"))
         .rolls
         .iter()
@@ -351,16 +356,35 @@ fn note_rank(s: &Stat, cat: Option<&str>) -> u8 {
     let is = |words: &[&str]| words.iter().any(|w| s.key.contains(w));
     let fits = match s.note {
         None => return 1,
-        Some("На предмете") => {
-            (armour && is(&["броне", "брони", "уклонени", "энергетическ", "блока"]))
-                || (weapon && is(&["меткост", "скорости атаки", "добивание"]))
+        Some("Local") => {
+            (armour
+                && is(&[
+                    "броне",
+                    "брони",
+                    "уклонени",
+                    "энергетическ",
+                    "блока",
+                    "armour",
+                    "evasion",
+                    "energy shield",
+                    "block",
+                ]))
+                || (weapon
+                    && is(&[
+                        "меткост",
+                        "скорости атаки",
+                        "добивание",
+                        "accuracy",
+                        "attack speed",
+                        "culling",
+                    ]))
         }
-        Some("Доспехи") => armour,
-        Some("Оружие") => weapon,
-        Some("Бижутерия") => cat.starts_with("accessory."),
-        Some("Самоцвет") => cat == "jewel",
-        Some("Оберег") => cat == "flask.charm",
-        Some("Флакон") => cat.starts_with("flask."),
+        Some("Armour") => armour,
+        Some("Weapons") => weapon,
+        Some("Jewellery") => cat.starts_with("accessory."),
+        Some("Jewel") => cat == "jewel",
+        Some("Charm") => cat == "flask.charm",
+        Some("Flask") => cat.starts_with("flask."),
         Some(_) => return 1,
     };
     if fits { 0 } else { 2 }

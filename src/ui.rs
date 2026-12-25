@@ -15,6 +15,7 @@ use crate::guide::{Block, File, Place, State};
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
 use crate::killers::Stone;
+use crate::lang::Lang;
 use crate::maps::{self, Danger};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
@@ -394,8 +395,11 @@ fn price(ui: &mut Ui, app: &mut App) {
             search = ui.add_enabled(!busy, b).clicked();
             if let Look::Done(f) = &c.look {
                 if ui.button("Открыть в браузере").clicked() {
-                    app.actions
-                        .push(Action::Open(trade::page_url(&app.cfg.league, &f.id)));
+                    app.actions.push(Action::Open(trade::page_url(
+                        app.cfg.lang,
+                        &app.cfg.league,
+                        &f.id,
+                    )));
                 }
                 if trade::typical(&f.listings, |x| app.rates.exalted(x)).is_some() {
                     keep = add_button(ui, c.added);
@@ -1284,7 +1288,7 @@ fn recorded(ui: &mut Ui, app: &mut App) {
 
 /// Search strings are worth keeping: the list changes far less often than
 /// the window is drawn.
-fn searches(ui: &Ui, list: &[Danger]) -> Option<(String, String)> {
+fn searches(ui: &Ui, list: &[Danger], lang: Lang) -> Option<(String, String)> {
     type Kept = (Vec<Danger>, Option<(String, String)>);
     let id = ui.id().with("searches");
     if let Some((l, s)) = ui.data(|d| d.get_temp::<Kept>(id))
@@ -1292,7 +1296,7 @@ fn searches(ui: &Ui, list: &[Danger]) -> Option<(String, String)> {
     {
         return s;
     }
-    let s = maps::search(list, true).zip(maps::search(list, false));
+    let s = maps::search(list, true, lang).zip(maps::search(list, false, lang));
     ui.data_mut(|d| d.insert_temp::<Kept>(id, (list.to_vec(), s.clone())));
     s
 }
@@ -1304,7 +1308,7 @@ fn dangers(ui: &mut Ui, app: &mut App) {
         "{key} на путевом камне покажет их красным. Отмечать можно и там."
     )));
     ui.add_space(4.0);
-    let found = searches(ui, &app.cfg.dangers);
+    let found = searches(ui, &app.cfg.dangers, app.cfg.lang);
     // Remembers what was copied, so an edited list asks for a new copy.
     let id = ui.id().with("copied");
     ui.horizontal(|ui| {
@@ -1346,7 +1350,7 @@ fn dangers(ui: &mut Ui, app: &mut App) {
             ui.set_width(ui.available_width());
             killers(ui, app);
             ui.add_space(8.0);
-            let known: Vec<Danger> = maps::known().collect();
+            let known: Vec<Danger> = maps::known(app.cfg.lang).collect();
             let mut rest = known.iter();
             for (title, mods) in maps::GROUPS {
                 section(ui, title, None);
@@ -1905,6 +1909,15 @@ fn settings(ui: &mut Ui, app: &mut App) {
                     });
                 if pick != app.cfg.league {
                     app.set_league(pick);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Язык игры")
+                    .on_hover_text("Меняется и сам, когда проверяешь вещь на другом языке.");
+                for l in [Lang::Ru, Lang::En] {
+                    if ui.selectable_label(app.cfg.lang == l, l.title()).clicked() {
+                        app.set_language(l);
+                    }
                 }
             });
             apply |= ui

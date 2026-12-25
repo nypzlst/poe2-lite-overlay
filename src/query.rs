@@ -184,7 +184,10 @@ impl Search {
         let sum = |words: &[&str]| -> (f64, usize) {
             it.mods
                 .iter()
-                .filter(|m| words.iter().any(|w| m.text.ends_with(w)))
+                .filter(|m| {
+                    let t = m.text.to_lowercase();
+                    words.iter().any(|w| t.ends_with(w))
+                })
                 .filter_map(|m| m.stat.as_ref()?.value)
                 .fold((0.0, 0), |(s, n), v| (s + v, n + 1))
         };
@@ -192,8 +195,14 @@ impl Search {
             "к сопротивлению огню",
             "к сопротивлению холоду",
             "к сопротивлению молнии",
+            "to fire resistance",
+            "to cold resistance",
+            "to lightning resistance",
         ]);
-        let (all, n2) = sum(&["к сопротивлению всем стихиям"]);
+        let (all, n2) = sum(&[
+            "к сопротивлению всем стихиям",
+            "to all elemental resistances",
+        ]);
         let total = single + all * 3.0;
         // With a single line the plain stat says the same thing.
         if n1 + n2 > 1 && total > 0.0 {
@@ -326,30 +335,66 @@ fn score(f: &Filter, armour: bool, martial: bool, has_total: bool) -> Option<u32
                     "к сопротивлению огню",
                     "к сопротивлению холоду",
                     "к сопротивлению молнии",
+                    "to fire resistance",
+                    "to cold resistance",
+                    "to lightning resistance",
                 ])
             {
                 return None; // already inside the total
             }
-            if armour && has(&["броне", "брони", "уклонени", "энергетического щита"])
+            if armour
+                && has(&[
+                    "броне",
+                    "брони",
+                    "уклонени",
+                    "энергетического щита",
+                    "armour",
+                    "evasion",
+                    "energy shield",
+                ])
             {
                 return None; // already inside the defence value
             }
-            if martial && has(&["физического урона", "скорости атаки", "добавляет от"])
+            if martial
+                && has(&[
+                    "физического урона",
+                    "скорости атаки",
+                    "добавляет от",
+                    "physical damage",
+                    "attack speed",
+                    "adds ",
+                ])
             {
                 return None; // already inside the damage value
             }
-            if has(&["к уровню всех", "скорости передвижения", "к духу"])
-            {
+            if has(&[
+                "к уровню всех",
+                "скорости передвижения",
+                "к духу",
+                "to level of all",
+                "movement speed",
+                "to spirit",
+            ]) {
                 return Some(1);
             }
             if has(&[
                 "к максимуму здоровья",
                 "к сопротивлению хаосу",
                 "скорости сотворения чар",
+                "to maximum life",
+                "to chaos resistance",
+                "increased cast speed",
             ]) {
                 return Some(4);
             }
-            if has(&["радиуса обзора", "порогу", "регенераци"]) {
+            if has(&[
+                "радиуса обзора",
+                "порогу",
+                "регенераци",
+                "light radius",
+                "threshold",
+                "regeneration",
+            ]) {
                 return None;
             }
             f.tier.map(|t| if t <= 3 { 4 + t } else { WEAK + t })

@@ -1,5 +1,7 @@
-//! Parser for the item text the Russian client copies on Ctrl+C.
+//! Parser for the item text the game copies on Ctrl+C. Words of both
+//! languages stand side by side: they cannot be mixed up.
 
+use crate::lang::Lang;
 use crate::statdb::{Db, Kind, StatMatch};
 use crate::text::{first_number, name_key};
 
@@ -68,66 +70,65 @@ pub struct Item {
 
 const SEPARATOR: &str = "--------";
 
-/// Class names as the client prints them (plural) -> trade category.
-const CATEGORIES: [(&str, &str); 46] = [
-    ("посохи", "weapon.staff"),
-    ("боевые посохи", "weapon.warstaff"),
-    ("жезлы", "weapon.wand"),
-    ("скипетры", "weapon.sceptre"),
-    ("луки", "weapon.bow"),
-    ("самострелы", "weapon.crossbow"),
-    ("арбалеты", "weapon.crossbow"),
-    ("копья", "weapon.spear"),
-    ("кистени", "weapon.flail"),
-    ("цепы", "weapon.flail"),
-    ("когти", "weapon.claw"),
-    ("кинжалы", "weapon.dagger"),
-    ("одноручные мечи", "weapon.onesword"),
-    ("одноручные топоры", "weapon.oneaxe"),
-    ("одноручные булавы", "weapon.onemace"),
-    ("двуручные мечи", "weapon.twosword"),
-    ("двуручные топоры", "weapon.twoaxe"),
-    ("двуручные булавы", "weapon.twomace"),
-    ("талисманы", "weapon.talisman"),
-    ("удочки", "weapon.rod"),
-    ("ловушки", "weapon.trap"),
-    ("шлемы", "armour.helmet"),
-    ("нательные доспехи", "armour.chest"),
-    ("нательная броня", "armour.chest"),
-    ("перчатки", "armour.gloves"),
-    ("сапоги", "armour.boots"),
-    ("обувь", "armour.boots"),
-    ("колчаны", "armour.quiver"),
-    ("щиты", "armour.shield"),
-    ("баклеры", "armour.buckler"),
-    ("фокусы", "armour.focus"),
-    ("амулеты", "accessory.amulet"),
-    ("пояса", "accessory.belt"),
-    ("кольца", "accessory.ring"),
-    ("самоцветы", "jewel"),
-    ("флаконы жизни", "flask.life"),
-    ("флаконы маны", "flask.mana"),
-    ("обереги", "flask.charm"),
-    ("путевые камни", "map.waystone"),
-    ("плитки", "map.tablet"),
-    ("реликвии", "sanctum.relic"),
-    ("камни умений", "gem.activegem"),
-    ("камни поддержки", "gem.supportgem"),
-    ("мета-камни", "gem.metagem"),
-    ("руны", "currency.rune"),
-    ("предсказания", "currency.omen"),
+/// Class names as the client prints them -> trade category.
+const CATEGORIES: [(&str, &str, &str); 46] = [
+    ("посохи", "staves", "weapon.staff"),
+    ("боевые посохи", "quarterstaves", "weapon.warstaff"),
+    ("жезлы", "wands", "weapon.wand"),
+    ("скипетры", "sceptres", "weapon.sceptre"),
+    ("луки", "bows", "weapon.bow"),
+    ("самострелы", "crossbows", "weapon.crossbow"),
+    ("копья", "spears", "weapon.spear"),
+    ("кистени", "flails", "weapon.flail"),
+    ("когти", "claws", "weapon.claw"),
+    ("кинжалы", "daggers", "weapon.dagger"),
+    ("одноручные мечи", "one hand swords", "weapon.onesword"),
+    ("одноручные топоры", "one hand axes", "weapon.oneaxe"),
+    ("одноручные булавы", "one hand maces", "weapon.onemace"),
+    ("двуручные мечи", "two hand swords", "weapon.twosword"),
+    ("двуручные топоры", "two hand axes", "weapon.twoaxe"),
+    ("двуручные булавы", "two hand maces", "weapon.twomace"),
+    ("талисманы", "talismans", "weapon.talisman"),
+    ("удочки", "fishing rods", "weapon.rod"),
+    ("ловушки", "traps", "weapon.trap"),
+    ("шлемы", "helmets", "armour.helmet"),
+    ("нательные доспехи", "body armours", "armour.chest"),
+    ("перчатки", "gloves", "armour.gloves"),
+    ("сапоги", "boots", "armour.boots"),
+    ("колчаны", "quivers", "armour.quiver"),
+    ("щиты", "shields", "armour.shield"),
+    ("ростовые щиты", "tower shields", "armour.towershield"),
+    ("тарджеты", "targes", "armour.targe"),
+    ("гербовые щиты", "crest shields", "armour.crestshield"),
+    ("баклеры", "bucklers", "armour.buckler"),
+    ("фокусы", "foci", "armour.focus"),
+    ("амулеты", "amulets", "accessory.amulet"),
+    ("пояса", "belts", "accessory.belt"),
+    ("кольца", "rings", "accessory.ring"),
+    ("самоцветы", "jewels", "jewel"),
+    ("флаконы жизни", "life flasks", "flask.life"),
+    ("флаконы маны", "mana flasks", "flask.mana"),
+    ("обереги", "charms", "flask.charm"),
+    ("путевые камни", "waystones", "map.waystone"),
+    ("плитки", "tablet", "map.tablet"),
+    ("реликвии", "relics", "sanctum.relic"),
+    ("малые реликвии", "small relics", "sanctum.relic"),
+    ("средние реликвии", "medium relics", "sanctum.relic"),
+    ("большие реликвии", "large relics", "sanctum.relic"),
+    ("камни умений", "skill gems", "gem.activegem"),
+    ("камни поддержки", "support gems", "gem.supportgem"),
+    ("предзнаменования", "omen", "currency.omen"),
 ];
 
 fn category(class: &str) -> Option<&'static str> {
     let k = name_key(class);
-    CATEGORIES.iter().find(|(n, _)| *n == k).map(|(_, c)| *c)
+    let found = CATEGORIES.iter().find(|(ru, en, _)| *ru == k || *en == k);
+    found.map(|(_, _, c)| *c)
 }
 
 /// Cheap check that the clipboard holds an item at all.
 pub fn looks_like_item(text: &str) -> bool {
-    text.trim_start_matches('\u{feff}')
-        .trim_start()
-        .starts_with("Класс предмета:")
+    Lang::of(text).is_some()
 }
 
 pub fn parse(text: &str, db: &Db) -> Option<Item> {
@@ -147,17 +148,17 @@ pub fn parse(text: &str, db: &Db) -> Option<Item> {
     };
     let mut names: Vec<&str> = vec![];
     for l in &sections[0] {
-        if let Some(v) = value(l, "Класс предмета") {
+        if let Some(v) = value(l, ["Класс предмета", "Item Class"]) {
             it.class = v.to_owned();
             it.category = category(v);
-        } else if let Some(v) = value(l, "Редкость") {
+        } else if let Some(v) = value(l, ["Редкость", "Rarity"]) {
             it.rarity = match name_key(v).as_str() {
-                "обычный" => Rarity::Normal,
-                "волшебный" => Rarity::Magic,
-                "редкий" => Rarity::Rare,
-                "уникальный" => Rarity::Unique,
-                "валюта" => Rarity::Currency,
-                "камень" => Rarity::Gem,
+                "обычный" | "normal" => Rarity::Normal,
+                "волшебный" | "magic" => Rarity::Magic,
+                "редкий" | "rare" => Rarity::Rare,
+                "уникальный" | "unique" => Rarity::Unique,
+                "валюта" | "currency" => Rarity::Currency,
+                "камень" | "gem" => Rarity::Gem,
                 _ => Rarity::Other,
             };
         } else {
@@ -183,19 +184,21 @@ impl Item {
     }
 }
 
-fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    line.strip_prefix(name)?
-        .trim_start()
-        .strip_prefix(':')
-        .map(str::trim)
+fn value<'a>(line: &'a str, names: [&str; 2]) -> Option<&'a str> {
+    let rest = names.iter().find_map(|n| line.strip_prefix(n));
+    rest?.trim_start().strip_prefix(':').map(str::trim)
 }
 
 fn read_flag(it: &mut Item, l: &str) {
     match l {
-        "Осквернено" | "Дважды осквернено" => it.corrupted = true,
-        "Отражено" | "Отзеркалено" => it.mirrored = true,
-        "Расколотый предмет" => it.fractured = true,
-        _ if l.starts_with("Неопознано") => it.unidentified = true,
+        "Осквернено" | "Дважды осквернено" | "Corrupted" | "Twice Corrupted" => {
+            it.corrupted = true
+        }
+        "Отражено" | "Отзеркалено" | "Mirrored" => it.mirrored = true,
+        "Расколотый предмет" | "Fractured Item" => it.fractured = true,
+        _ if l.starts_with("Неопознано") || l.starts_with("Unidentified") => {
+            it.unidentified = true
+        }
         _ => {}
     }
 }
@@ -203,6 +206,7 @@ fn read_flag(it: &mut Item, l: &str) {
 fn read_names(it: &mut Item, names: &[&str], db: &Db) {
     let full = names.last().copied().unwrap_or_default();
     let base = full.strip_suffix(" высокого качества").unwrap_or(full);
+    let base = base.strip_prefix("Superior ").unwrap_or(base);
     if names.len() > 1 {
         it.name = Some(names[0].to_owned());
     }
@@ -219,12 +223,12 @@ fn read_names(it: &mut Item, names: &[&str], db: &Db) {
         None => it.base = base.to_owned(),
     }
     // `Путевой камень (Ур. 15)`: the level is a part of the base type.
-    if let Some(rest) = it.base.strip_prefix("Путевой камень") {
+    let waystone = ["Путевой камень", "Waystone"];
+    if waystone.iter().any(|w| it.base.starts_with(w)) {
         it.category = Some("map.waystone");
-        it.waystone_tier = rest
-            .split_once("(Ур. ")
-            .and_then(|(_, r)| first_number(r))
-            .map(|n| n as u32);
+        let tier = ["(Ур. ", "(Tier "];
+        let tier = tier.iter().find_map(|t| it.base.split_once(t));
+        it.waystone_tier = tier.and_then(|(_, r)| first_number(r)).map(|n| n as u32);
     }
 }
 
@@ -252,38 +256,57 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
         let num = first_number(v);
         let int = num.map(|n| n as u32);
         match name.trim() {
-            "Качество" => it.quality = int,
-            "Броня" => it.armour = num,
-            "Уклонение" => it.evasion = num,
-            "Энергетический щит" => it.energy_shield = num,
-            "Рунический барьер" => it.ward = num,
-            "Шанс блока" => it.block = num,
-            "Дух" => it.spirit = num,
-            "Физический урон" => phys = damage(v),
-            "Урон от огня" | "Урон от холода" | "Урон от молнии" | "Урон от стихий" => {
-                ele += damage(v)
-            }
-            "Шанс крит. попадания" | "Шанс критического удара" => {
+            "Качество" | "Quality" => it.quality = int,
+            "Броня" | "Armour" => it.armour = num,
+            "Уклонение" | "Evasion Rating" => it.evasion = num,
+            "Энергетический щит" | "Energy Shield" => it.energy_shield = num,
+            "Рунический барьер" | "Runic Ward" => it.ward = num,
+            "Шанс блока" | "Block chance" | "Block Chance" => it.block = num,
+            "Дух" | "Spirit" => it.spirit = num,
+            "Физический урон" | "Physical Damage" => phys = damage(v),
+            "Урон от огня"
+            | "Урон от холода"
+            | "Урон от молнии"
+            | "Урон от стихий"
+            | "Fire Damage"
+            | "Cold Damage"
+            | "Lightning Damage"
+            | "Elemental Damage" => ele += damage(v),
+            "Шанс крит. попадания" | "Шанс критического удара" | "Critical Hit Chance" => {
                 it.crit = num
             }
-            "Атак в секунду" => it.aps = num,
-            "Уровень предмета" => it.ilvl = int,
-            "Уровень путевого камня" => it.waystone_tier = int,
+            "Атак в секунду" | "Attacks per Second" => it.aps = num,
+            "Уровень предмета" | "Item Level" => it.ilvl = int,
+            "Уровень путевого камня" | "Waystone Tier" => {
+                it.waystone_tier = int
+            }
             "Доступно возрождений"
             | "Редкость предметов"
             | "Размер групп монстров"
             | "Шанс выпадения путевого камня"
             | "Редкость монстров"
-            | "Эффективность монстров" => {
+            | "Эффективность монстров"
+            | "Волшебные монстры"
+            | "Редкие монстры"
+            | "Revives Available"
+            | "Item Rarity"
+            | "Pack Size"
+            | "Waystone Drop Chance"
+            | "Monster Rarity"
+            | "Monster Effectiveness"
+            | "Magic Monsters"
+            | "Rare Monsters" => {
                 let v = v.trim_end_matches("(augmented)").trim_end();
                 it.waystone_facts.push((name.trim().into(), v.into()));
             }
-            "Уровень" => {
+            "Уровень" | "Level" => {
                 it.level = int;
                 uncut_level = int;
             }
-            "Гнезда" | "Гнёзда" => it.sockets = v.split_whitespace().count() as u32,
-            "Размер стопки" => it.stack = int.unwrap_or(1).max(1),
+            "Гнезда" | "Гнёзда" | "Sockets" => {
+                it.sockets = v.split_whitespace().count() as u32
+            }
+            "Размер стопки" | "Stack Size" => it.stack = int.unwrap_or(1).max(1),
             _ => {}
         }
     }
@@ -298,29 +321,32 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
 
 fn header(l: &str) -> Option<Mod> {
     let body = l.strip_prefix('{')?.trim_end_matches('}').trim();
-    let has = |s: &str| body.contains(s);
-    let kind = if has("Расколотое") {
+    // The name of the modifier may be any word.
+    let what = body.split('"').next().unwrap_or(body);
+    let has = |s: [&str; 2]| s.iter().any(|w| what.contains(w));
+    let kind = if has(["Расколотое", "Fractured"]) {
         Kind::Fractured
-    } else if has("Очернённое") {
+    } else if has(["Очернённое", "Desecrated"]) {
         Kind::Desecrated
-    } else if has("Ремесленное") {
+    } else if has(["Ремесленное", "Crafted"]) {
         Kind::Crafted
-    } else if has("Собственное свойство") {
+    } else if has(["Собственное свойство", "Implicit"]) {
         Kind::Implicit
-    } else if body.starts_with("Улучшение") {
+    } else if has(["Улучшение", "Enhancement"]) {
         Kind::Enchant
     } else {
         Kind::Explicit
     };
-    let affix = if has("Префикс") {
+    let affix = if has(["Префикс", "Prefix"]) {
         Some(Affix::Prefix)
-    } else if has("Суффикс") {
+    } else if has(["Суффикс", "Suffix"]) {
         Some(Affix::Suffix)
     } else {
         None
     };
-    let tier = body
-        .split_once("(Уровень:")
+    let tier = ["(Уровень:", "(Tier:"]
+        .iter()
+        .find_map(|t| body.split_once(t))
         .and_then(|(_, r)| first_number(r.split(')').next()?))
         .map(|n| n as u32);
     Some(Mod {
@@ -332,7 +358,7 @@ fn header(l: &str) -> Option<Mod> {
     })
 }
 
-/// Marks such as "(rune)" the client leaves in English on every language.
+/// Marks such as "(rune)" stay in English in every language.
 fn split_tag(l: &str) -> (&str, Option<Kind>) {
     for (tag, k) in [
         ("(rune)", Kind::Rune),
@@ -361,8 +387,9 @@ fn read_mods(it: &mut Item, sections: &[Vec<&str>], db: &Db) {
                 }
                 continue;
             }
-            let l = l
-                .strip_suffix("— Неизменяемое значение")
+            let l = ["— Неизменяемое значение", "— Unscalable Value"]
+                .iter()
+                .find_map(|t| l.strip_suffix(t))
                 .map_or(*l, str::trim_end);
             let (body, tag) = split_tag(l);
             if let Some((m, lines)) = &mut current {

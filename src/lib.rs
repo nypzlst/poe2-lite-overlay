@@ -5,6 +5,7 @@ pub mod http;
 pub mod icons;
 pub mod item;
 pub mod killers;
+pub mod lang;
 pub mod maps;
 pub mod names;
 pub mod ninja;

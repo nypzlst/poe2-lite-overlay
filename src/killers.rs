@@ -370,6 +370,7 @@ fn by_chance(score: f64, tallies: &[Tally], groups: &[Group], died: &[bool], rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::Lang;
     use crate::maps;
 
     struct Dice(u64);
@@ -389,7 +390,7 @@ mod tests {
 
     /// Modifiers of real waystones from the trade site.
     fn stones() -> Vec<Vec<Danger>> {
-        let known: Vec<Danger> = maps::known().collect();
+        let known: Vec<Danger> = maps::known(Lang::Ru).collect();
         include_str!("../tests/fixtures/waystones_ru.txt")
             .split("\n\n")
             .filter(|t| !t.contains("Неопознано"))
@@ -425,7 +426,7 @@ mod tests {
     #[test]
     fn finds_the_killer_and_spares_the_innocent() {
         let stones = stones();
-        let known: Vec<Danger> = maps::known().collect();
+        let known: Vec<Danger> = maps::known(Lang::Ru).collect();
         let mut dice = Dice(7);
         let (mut found, mut framed, mut nobody) = (0, 0, 0);
         const GAMES: usize = 60;
@@ -576,7 +577,7 @@ mod tests {
     #[ignore = "prints how often the verdict is right"]
     fn odds() {
         let stones = stones();
-        let known: Vec<Danger> = maps::known().collect();
+        let known: Vec<Danger> = maps::known(Lang::Ru).collect();
         let mut dice = Dice(11);
         for (name, odds, guilty) in [
             ("strong 10->80", (10, 80), true),

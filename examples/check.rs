@@ -1,5 +1,6 @@
 //! Console price check for item texts from a file:
 //! `cargo run --example check -- tests/fixtures/items_ru.txt [limit]`
+use poe2_lite_overlay::lang::Lang;
 use poe2_lite_overlay::{http::Client, item, ninja::Rates, query::Search, store, trade};
 
 fn main() {
@@ -9,11 +10,13 @@ fn main() {
         .next()
         .and_then(|n| n.parse().ok())
         .unwrap_or(usize::MAX);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lang = Lang::of(&text).expect("item texts");
     let http = Client::new().unwrap();
     let t = std::time::Instant::now();
-    let db = store::load_db(&http).unwrap();
+    let db = store::load_db(&http, lang).unwrap();
     println!("словари: {:?}", t.elapsed());
-    let league = store::leagues(&http).unwrap().remove(0);
+    let league = store::leagues(&http, lang).unwrap().remove(0);
     let rates = Rates::load(&http, &league).unwrap();
     println!(
         "{league}: курсов {}, 1 div = {:.0} ex",
@@ -21,9 +24,10 @@ fn main() {
         rates.exalted_per_divine
     );
     let mut site = trade::Trade::default();
-    let text = std::fs::read_to_string(file).unwrap();
-    for t in text.split("Класс предмета:").skip(1).take(limit) {
-        let it = item::parse(&format!("Класс предмета:{t}"), &db).unwrap();
+    site.lang = lang;
+    let first = text.split_inclusive(':').next().unwrap_or_default();
+    for t in text.split(first).skip(1).take(limit) {
+        let it = item::parse(&format!("{first}{t}"), &db).unwrap();
         let s = Search::new(&it, 90);
         println!(
             "\n## {} / {} [{:?}]",

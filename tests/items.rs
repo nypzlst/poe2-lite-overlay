@@ -1,11 +1,17 @@
 use std::fs;
 
 use poe2_lite_overlay::item::{self, Affix, Item, Rarity};
+use poe2_lite_overlay::lang::Lang;
 use poe2_lite_overlay::maps::{self, Danger};
+use poe2_lite_overlay::query::Search;
 use poe2_lite_overlay::statdb::{Db, Kind};
 
 fn db() -> Db {
-    let read = |n: &str| fs::read_to_string(format!("tests/fixtures/{n}.json")).unwrap();
+    dictionaries(Lang::Ru)
+}
+
+fn dictionaries(lang: Lang) -> Db {
+    let read = |n: &str| fs::read_to_string(format!("tests/fixtures/{}", lang.file(n))).unwrap();
     Db::new(
         serde_json::from_str(&read("stats")).unwrap(),
         serde_json::from_str(&read("items")).unwrap(),
@@ -138,7 +144,7 @@ fn currency_stack() {
 #[test]
 fn real_waystones_match_the_danger_list() {
     let db = db();
-    let known: Vec<_> = maps::known().collect();
+    let known: Vec<_> = maps::known(Lang::Ru).collect();
     let text = fs::read_to_string("tests/fixtures/waystones_ru.txt").unwrap();
     let mut seen = 0;
     for t in text.split("\n\n") {
@@ -152,4 +158,65 @@ fn real_waystones_match_the_danger_list() {
         }
     }
     assert!(seen > 100, "{seen}");
+}
+
+#[test]
+fn the_english_game_is_read_too() {
+    let db = dictionaries(Lang::En);
+    let text = fs::read_to_string("tests/fixtures/items_en.txt").unwrap();
+    let all: Vec<Item> = text
+        .split("\n\n")
+        .map(|t| {
+            assert_eq!(Lang::of(t), Some(Lang::En));
+            item::parse(t, &db).expect("item")
+        })
+        .collect();
+    let [bow, armour, belt, magic, targe, ring, stone, orb] = &all[..] else {
+        panic!("{}", all.len());
+    };
+    for it in &all {
+        assert!(it.base_known || it.currency_id.is_some(), "{}", it.base);
+        for m in &it.mods {
+            assert!(m.stat.is_some(), "{}: {}", it.base, m.text);
+        }
+    }
+    assert_eq!((bow.rarity, bow.sockets), (Rarity::Rare, 2));
+    assert_eq!((bow.phys_dps, bow.quality), (Some(360.0), Some(20)));
+    assert!(bow.fractured && !bow.corrupted);
+    let phys = stat(bow, "171");
+    assert_eq!((phys.kind, phys.tier), (Kind::Fractured, Some(1)));
+    // A name such as "of the Crafted Ranger" says nothing about the kind.
+    assert_eq!(stat(bow, "Accuracy").kind, Kind::Explicit);
+    assert_eq!(stat(bow, "Projectile").affix, Some(Affix::Suffix));
+    assert_eq!(stat(bow, "bolts").stat.as_ref().unwrap().value, Some(2.0));
+
+    assert_eq!(armour.category, Some("armour.chest"));
+    assert_eq!((armour.armour, armour.corrupted), (Some(2215.0), true));
+    let local = &stat(armour, "increased Armour").stat;
+    assert_eq!(local.as_ref().unwrap().ids, ["explicit.stat_1062208444"]);
+    let search = Search::new(armour, 90);
+    let on: Vec<_> = search.filters.iter().filter(|f| f.on).collect();
+    assert!(on.iter().any(|f| f.label.contains("82%")), "{on:?}");
+    assert!(on.iter().any(|f| f.label.contains("maximum Life")));
+
+    let less = stat(belt, "reduced Charm Charges").stat.as_ref().unwrap();
+    assert_eq!((less.value, less.range), (Some(14.0), Some((10.0, 15.0))));
+    assert_eq!(magic.base, "Rider Bow");
+    assert_eq!(
+        magic.name.as_deref(),
+        Some("Crackling Rider Bow of the Brute")
+    );
+    assert_eq!(targe.category, Some("armour.targe"));
+    assert!(ring.unidentified && ring.rarity == Rarity::Unique);
+    assert_eq!((orb.currency_id.as_deref(), orb.stack), (Some("chaos"), 15));
+
+    assert_eq!(
+        (stone.waystone_tier, stone.waystone_facts.len()),
+        (Some(15), 5)
+    );
+    let known: Vec<_> = maps::known(Lang::En).collect();
+    for m in &stone.mods {
+        assert!(known.contains(&Danger::of(m)), "{}", m.text);
+    }
+    assert_eq!(stone.mods.len(), 6);
 }

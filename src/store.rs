@@ -10,8 +10,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::http::Client;
+use crate::lang::Lang;
 use crate::statdb::{Db, Groups, RawItem, RawStat, RawStatic};
-use crate::trade;
 use crate::vision::Picture;
 
 const DICT_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -111,17 +111,18 @@ fn fresh(name: &str) -> bool {
 /// `usable` tells whether a cached copy has everything this version needs.
 fn dictionary<T: DeserializeOwned + Serialize>(
     http: &Client,
+    lang: Lang,
     kind: &str,
     usable: fn(&T) -> bool,
 ) -> Result<T, String> {
-    let name = format!("{kind}.json");
+    let name = lang.file(kind);
     if fresh(&name)
         && let Some(v) = load(&name).filter(usable)
     {
         return Ok(v);
     }
     let got = http
-        .get(trade::HOST, &format!("/api/trade2/data/{kind}"))
+        .get(lang.host(), &format!("/api/trade2/data/{kind}"))
         .and_then(|r| {
             if r.status == 200 {
                 Ok(r.body)
@@ -140,17 +141,18 @@ fn dictionary<T: DeserializeOwned + Serialize>(
     }
 }
 
-pub fn load_db(http: &Client) -> Result<Db, String> {
-    let stats: Groups<RawStat> = dictionary(http, "stats", |_| true)?;
-    let items: Groups<RawItem> = dictionary(http, "items", |_| true)?;
+pub fn load_db(http: &Client, lang: Lang) -> Result<Db, String> {
+    let stats: Groups<RawStat> = dictionary(http, lang, "stats", |_| true)?;
+    let items: Groups<RawItem> = dictionary(http, lang, "items", |_| true)?;
     // Copies saved before icons were added have no image paths.
-    let names: Groups<RawStatic> = dictionary(http, "static", |g: &Groups<RawStatic>| {
+    let names: Groups<RawStatic> = dictionary(http, lang, "static", |g: &Groups<RawStatic>| {
         g.result
             .iter()
             .flat_map(|g| &g.entries)
             .any(|e| e.image.is_some())
     })?;
-    let db = Db::new(stats, items, names);
+    let mut db = Db::new(stats, items, names);
+    db.lang = lang;
     if db.is_empty() {
         Err("База свойств пуста".into())
     } else {
@@ -158,8 +160,8 @@ pub fn load_db(http: &Client) -> Result<Db, String> {
     }
 }
 
-pub fn leagues(http: &Client) -> Result<Vec<String>, String> {
-    let r = http.get(trade::HOST, "/api/trade2/data/leagues")?;
+pub fn leagues(http: &Client, lang: Lang) -> Result<Vec<String>, String> {
+    let r = http.get(lang.host(), "/api/trade2/data/leagues")?;
     let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
     let list: Vec<String> = v["result"]
         .as_array()

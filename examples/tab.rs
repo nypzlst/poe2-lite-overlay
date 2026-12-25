@@ -8,7 +8,9 @@ use poe2_lite_overlay::{
 
 fn main() {
     let http = Client::new().unwrap();
-    let want = store::load_db(&http).unwrap().pictures();
+    let want = store::load_db(&http, Default::default())
+        .unwrap()
+        .pictures();
     let book = pictures::kept(&want).unwrap_or_else(|| {
         pictures::load(&want, &|n, of| eprintln!("картинки {n} из {of}")).unwrap()
     });

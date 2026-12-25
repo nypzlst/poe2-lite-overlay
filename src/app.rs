@@ -14,7 +14,8 @@ use crate::http::Client;
 use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
 use crate::killers::{AREA, Diary, Stone};
-use crate::maps::Danger;
+use crate::lang::Lang;
+use crate::maps::{self, Danger};
 use crate::names::Names;
 use crate::ninja::Rates;
 use crate::pictures::{self, Book};
@@ -53,7 +54,7 @@ pub enum Action {
 }
 
 enum Job {
-    Dictionaries,
+    Dictionaries(Lang),
     Search {
         id: u64,
         league: String,
@@ -75,7 +76,7 @@ enum Reply {
     /// How many pictures of currency have arrived, out of how many.
     Pictures(usize, usize),
     Book(Result<Book, String>),
-    Names(Result<Names, String>),
+    Names(Lang, Result<Names, String>),
     Updated(Result<Option<String>, String>),
 }
 
@@ -188,7 +189,7 @@ impl App {
         let rates: Rates = store::load("rates.json").unwrap_or_default();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
-        let _ = jobs.send(Job::Dictionaries);
+        let _ = jobs.send(Job::Dictionaries(cfg.lang));
         Self {
             cfg,
             tab: Tab::Price,
@@ -238,6 +239,8 @@ impl App {
         while let Ok(r) = self.replies.try_recv() {
             any = true;
             match r {
+                // Words of the language the player has just left.
+                Reply::Db(Ok(db)) if db.lang != self.cfg.lang => {}
                 Reply::Db(Ok(db)) => {
                     self.db = Some(db);
                     self.db_error = None;
@@ -281,9 +284,10 @@ impl App {
                         }
                     }
                 }
-                Reply::Names(r) => {
+                Reply::Names(lang, r) => {
                     self.names_busy = false;
                     match r {
+                        _ if lang != self.cfg.lang => {}
                         Ok(n) => {
                             self.names = Some(n);
                             self.changes = None;
@@ -327,7 +331,22 @@ impl App {
 
     pub fn retry_dictionaries(&mut self) {
         self.db_error = None;
-        let _ = self.jobs.send(Job::Dictionaries);
+        let _ = self.jobs.send(Job::Dictionaries(self.cfg.lang));
+    }
+
+    /// Names on the trade site and on items follow the language of the game.
+    pub fn set_language(&mut self, lang: Lang) {
+        if self.cfg.lang == lang {
+            return;
+        }
+        self.cfg.lang = lang;
+        maps::translate(&mut self.cfg.dangers, lang);
+        self.check = None;
+        self.db = None;
+        (self.names, self.names_error) = (None, None);
+        self.changes = None;
+        self.actions.push(Action::Apply);
+        self.retry_dictionaries();
     }
 
     pub fn set_league(&mut self, league: String) {
@@ -394,6 +413,9 @@ impl App {
     pub fn item_text(&mut self, text: &str, add: bool) {
         self.note = None;
         self.tab = Tab::Price;
+        if let Some(l) = Lang::of(text) {
+            self.set_language(l);
+        }
         let Some(db) = self.db.clone() else {
             self.waiting_text = Some((text.to_owned(), add));
             self.note = Some("Загружаю базу свойств…".into());
@@ -713,7 +735,7 @@ impl App {
         let fresh = match &self.names {
             Some(n) => n.fresh(gems, trade::now()),
             None => {
-                let (kept, fresh) = Names::kept(gems);
+                let (kept, fresh) = Names::kept(self.cfg.lang, gems);
                 self.names = kept;
                 fresh
             }
@@ -723,9 +745,10 @@ impl App {
         }
         self.names_busy = true;
         let (out, wake) = (self.reply_to.clone(), self.wake.clone());
+        let lang = self.cfg.lang;
         thread::spawn(move || {
-            let r = Client::new().and_then(|c| Names::load(&c));
-            let _ = out.send(Reply::Names(r));
+            let r = Client::new().and_then(|c| Names::load(&c, lang));
+            let _ = out.send(Reply::Names(lang, r));
             wake();
         });
     }
@@ -762,10 +785,11 @@ fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + 
     let mut site = Trade::default();
     for job in inbox {
         let replies = match (&http, job) {
-            (Ok(c), Job::Dictionaries) => {
+            (Ok(c), Job::Dictionaries(lang)) => {
+                site.lang = lang;
                 vec![
-                    Reply::Leagues(store::leagues(c)),
-                    Reply::Db(store::load_db(c).map(Arc::new)),
+                    Reply::Leagues(store::leagues(c, lang)),
+                    Reply::Db(store::load_db(c, lang).map(Arc::new)),
                 ]
             }
             (Ok(c), Job::Search { id, league, body }) => {

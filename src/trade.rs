@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::{Client, Response, encode};
+use crate::lang::Lang;
 
-pub const HOST: &str = "ru.pathofexile.com";
 const PAGE: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +152,7 @@ fn parse_rules(spec: &str) -> Vec<Rule> {
 }
 
 pub struct Trade {
+    pub lang: Lang,
     policies: HashMap<&'static str, Policy>,
 }
 
@@ -167,7 +168,10 @@ impl Default for Trade {
                 Policy::new("12:4:10,16:12:300,50:300:300,1000:21600:1800"),
             ),
         ]);
-        Self { policies }
+        Self {
+            lang: Lang::default(),
+            policies,
+        }
     }
 }
 
@@ -211,9 +215,10 @@ impl Trade {
     }
 
     fn search(&mut self, http: &Client, league: &str, body: &Value) -> Result<SearchReply, Error> {
+        let host = self.lang.host();
         let path = format!("/api/trade2/search/poe2/{}", encode(league));
         let raw = self.guarded("search", false, || {
-            http.post_json(HOST, &path, &body.to_string())
+            http.post_json(host, &path, &body.to_string())
         })?;
         serde_json::from_slice(&raw)
             .map_err(|e| Error::Other(format!("Непонятный ответ сайта: {e}")))
@@ -226,12 +231,13 @@ impl Trade {
         items: &[String],
         patient: bool,
     ) -> Result<Vec<Listing>, Error> {
+        let host = self.lang.host();
         let path = format!(
             "/api/trade2/fetch/{}?query={}&realm=poe2",
             items.join(","),
             encode(id)
         );
-        let raw = self.guarded("fetch", patient, || http.get(HOST, &path))?;
+        let raw = self.guarded("fetch", patient, || http.get(host, &path))?;
         let v: Value = serde_json::from_slice(&raw).map_err(|e| Error::Other(e.to_string()))?;
         Ok(v["result"]
             .as_array()
@@ -335,9 +341,10 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub fn page_url(league: &str, id: &str) -> String {
+pub fn page_url(lang: Lang, league: &str, id: &str) -> String {
     format!(
-        "https://{HOST}/trade2/search/poe2/{}/{}",
+        "https://{}/trade2/search/poe2/{}/{}",
+        lang.host(),
         encode(league),
         encode(id)
     )

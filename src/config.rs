@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::lang::Lang;
 use crate::maps::Danger;
 
 pub const ALT: u8 = 1;
@@ -64,7 +65,7 @@ impl Slot {
     pub fn title(self) -> &'static str {
         match self {
             Self::Price => "Узнать цену предмета",
-            Self::Snapshot => "Посчитать валютную вкладку",
+            Self::Snapshot => "Посчитать вкладку тайника",
             Self::Add => "Добавить предмет к стешу",
             Self::Panel => "Открыть или закрыть окно",
         }
@@ -75,6 +76,8 @@ impl Slot {
 #[serde(default)]
 pub struct Config {
     pub league: String,
+    /// Of the game; noticed by itself on the first item.
+    pub lang: Lang,
     pub instant_only: bool,
     pub auto_search: bool,
     pub min_percent: u32,
@@ -96,6 +99,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             league: String::new(),
+            lang: Lang::default(),
             instant_only: true,
             auto_search: true,
             min_percent: 90,

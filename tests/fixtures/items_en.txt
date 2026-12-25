@@ -1,0 +1,161 @@
+Item Class: Crossbows
+Rarity: Rare
+Grim Thunder
+Siege Crossbow
+--------
+Quality: +20% (augmented)
+Physical Damage: 120-280 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.80 (augmented)
+Reload Time: 0.66 (augmented)
+--------
+Requires: Level 79, 89 (unmet) Str, 89 Dex
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
+35% increased Physical Damage (rune)
+--------
+{ Implicit Modifier }
+Loads 2 additional bolts
+--------
+{ Fractured Prefix Modifier "Merciless" (Tier: 1) — Damage, Physical, Attack }
+171(170-179)% increased Physical Damage
+{ Prefix Modifier "Flaring" (Tier: 1) — Damage, Physical, Attack }
+Adds 41(37-55) to 70(63-94) Physical Damage
+{ Suffix Modifier "of the Crafted Ranger" (Tier: 3) }
++175(168-236) to Accuracy Rating
+{ Suffix Modifier "of Acclaim" (Tier: 2) — Attack, Speed }
+18(17-19)% increased Attack Speed
+{ Desecrated Suffix Modifier "of the Essence" (Tier: 1) — Attack }
++7 to Level of all Projectile Skills
+--------
+Fractured Item
+
+Item Class: Body Armours
+Rarity: Rare
+Hollow Shell
+Soldier Cuirass
+--------
+Quality: +20% (augmented)
+Armour: 2215 (augmented)
+--------
+Requires: Level 65, 121 Str
+--------
+Sockets: S S S
+--------
+Item Level: 80
+--------
+{ Prefix Modifier "Athlete's" (Tier: 1) — Life }
++142(135-149) to maximum Life
+{ Prefix Modifier "Impregnable" (Tier: 1) — Defences }
+97(92-100)% increased Armour
+{ Suffix Modifier "of the Volcano" (Tier: 2) — Elemental, Fire, Resistance }
++38(36-40)% to Fire Resistance
+{ Suffix Modifier "of the Ice" (Tier: 1) — Elemental, Cold, Resistance }
++44(41-45)% to Cold Resistance
+{ Suffix Modifier "of Bameth" (Tier: 1) — Chaos, Resistance }
++25(24-27)% to Chaos Resistance
+--------
+Corrupted
+
+Item Class: Belts
+Rarity: Rare
+Kraken Lash
+Ornate Belt
+--------
+Requires: Level 59
+--------
+Item Level: 80
+--------
+{ Implicit Modifier }
+14(15-10)% reduced Charm Charges used
+{ Implicit Modifier — Charm }
+Has 2(1-3) Charm Slots
+--------
+{ Prefix Modifier "Fecund" (Tier: 1) — Life }
++161(150-174) to maximum Life
+{ Suffix Modifier "of the Titan" (Tier: 2) — Attribute }
++33(31-33) to Strength
+
+Item Class: Bows
+Rarity: Magic
+Superior Crackling Rider Bow of the Brute
+--------
+Quality: +8% (augmented)
+Physical Damage: 40-66 (augmented)
+Lightning Damage: 3-51 (lightning)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.20
+--------
+Requires: Level 51, 98 Dex
+--------
+Item Level: 60
+--------
+Bow Attacks fire an additional Arrow (rune)
+--------
+{ Prefix Modifier "Crackling" (Tier: 5) — Damage, Elemental, Lightning, Attack }
+Adds 3(1-4) to 51(47-71) Lightning Damage
+{ Suffix Modifier "of the Brute" (Tier: 8) — Attribute }
++6(5-8) to Strength
+
+Item Class: Targes
+Rarity: Normal
+Polished Targe
+--------
+Block chance: 25%
+Armour: 71
+Evasion Rating: 64
+--------
+Requires: Level 54, 42 Str, 42 Dex
+--------
+Item Level: 54
+--------
+Grants Skill: Raise Shield
+
+Item Class: Rings
+Rarity: Unique
+Blackheart
+Iron Ring
+--------
+Item Level: 41
+--------
+Unidentified
+
+Item Class: Waystones
+Rarity: Rare
+Wretched Vector
+Waystone (Tier 15)
+--------
+Monster Level: 79
+Revives Available: 1 (augmented)
+Item Rarity: +52% (augmented)
+Pack Size: +9% (augmented)
+Magic Monsters: +30% (augmented)
+Waystone Drop Chance: +95% (augmented)
+--------
+Item Level: 82
+--------
+{ Prefix Modifier "Tough" (Tier: 1) }
+20(20-25)% more Monster Life
+{ Prefix Modifier "Fleeting" (Tier: 1) }
+Monsters have 10(10-15)% increased Attack, Cast and Movement Speed
+{ Prefix Modifier "Profane" (Tier: 1) }
+Monsters deal 17(15-19)% of Damage as Extra Chaos
+{ Suffix Modifier "of the Prism" (Tier: 1) }
++31(30-34)% Monster Elemental Resistances
+{ Suffix Modifier "of Erosion" (Tier: 1) }
+Players are periodically Cursed with Elemental Weakness — Unscalable Value
+{ Suffix Modifier "of Hexwarding" (Tier: 1) }
+40(50-40)% less effect of Curses on Monsters
+--------
+Can be used in a Map Device, allowing you to enter a Map. Waystones can only be used once.
+
+Item Class: Stackable Currency
+Rarity: Currency
+Chaos Orb
+--------
+Stack Size: 15/20
+--------
+Removes a random modifier and augments a Rare item with a new random modifier
