@@ -259,6 +259,25 @@ fn dragging(s: &mut Shot, app: &mut App) {
     assert_eq!(moved, 70, "за текст и кнопки");
 }
 
+/// Local time the way the game's log has it (Howard Hinnant's algorithm).
+fn stamp() -> String {
+    let now = poe2_lite_overlay::session::local_now();
+    let z = now / 86_400 + 719_468;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let y = yoe + z / 146_097 * 400 + u64::from(m <= 2);
+    let s = now % 86_400;
+    format!(
+        "{y}/{m:02}/{d:02} {:02}:{:02}:{:02}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
 /// Requests come from a log written on the spot; all names are made up.
 fn trades(s: &mut Shot, app: &mut App) {
     use poe2_lite_overlay::deals::Step;
@@ -270,10 +289,13 @@ fn trades(s: &mut Shot, app: &mut App) {
     let say = |lines: &[&str]| {
         let mut f = std::fs::File::options().append(true).open(&path).unwrap();
         for l in lines {
-            writeln!(f, "2026/12/25 17:20:01 1 a [INFO Client 1] {l}\r").unwrap();
+            writeln!(f, "{} 1 a [INFO Client 1] {l}\r", stamp()).unwrap();
         }
     };
     let kept = app.cfg.clone();
+    (app.cfg.tried, app.cfg.game_dir) = (true, game.clone());
+    app.tab = Tab::Stash;
+    s.save(app, "3e-deals-question");
     (app.cfg.deals, app.cfg.game_dir) = (true, game);
     app.note = None;
     app.small = true;
@@ -308,7 +330,7 @@ fn trades(s: &mut Shot, app: &mut App) {
     app.follow_deals();
     s.save(app, "3b-deals");
     app.deals.stop();
-    app.follow_deals();
+    std::fs::write(&path, "").unwrap();
     say(&[
         "@Кому RingSmith: Hi, I would like to buy your Doom Loop, Amethyst Ring listed for 1.5 \
          divine in Conquerors of Wraeclast (stash tab \"b\"; position: left 3, top 7)",

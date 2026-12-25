@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::trade::seconds;
+
 /// Nobody waits longer than this for an answer.
 const PATIENCE: u64 = 15 * 60;
 /// How long a finished trade stays on the screen.
@@ -133,7 +135,8 @@ const WORDS: [Words; 2] = [
 ];
 
 /// What stands around the item in languages seen in real messages.
-const FRAMES: [(&str, &str); 2] = [
+const FRAMES: [(&str, &str); 3] = [
+    ("Olá, eu gostaria de comprar seu ", " listado por "),
     ("Bonjour, je souhaiterais t'acheter ", " pour "),
     ("你好，我想購買 ", " 標價 "),
 ];
@@ -258,22 +261,27 @@ pub struct Deals {
 
 impl Deals {
     /// Looks for new lines in the log. True if there is something to redraw.
+    /// The first look goes a little back: the player may already be waiting.
     pub fn refresh(&mut self, game_dir: &str, now: u64) -> bool {
         let path = Path::new(game_dir).join("logs").join("Client.txt");
-        let mut changed = self.tidy_up(now);
+        let mut changed = false;
         match self.tail.read(&path) {
             Ok(text) => {
                 self.error = None;
                 for l in text.lines() {
-                    changed |= self.line(l, now);
+                    // The log has the player's own time, just like `now`.
+                    let at = l.get(..19).and_then(seconds).unwrap_or(now).min(now);
+                    if now - at < PATIENCE {
+                        changed |= self.line(l, at);
+                    }
                 }
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        changed
+        self.tidy_up(now) || changed
     }
 
-    /// Stops following the log; the next look starts at its end.
+    /// Stops following the log and forgets everything.
     pub fn stop(&mut self) {
         *self = Self {
             next: self.next,
@@ -416,8 +424,7 @@ struct Tail {
 }
 
 impl Tail {
-    /// Whole lines written since the last time. What was there before the
-    /// first look is old news.
+    /// Whole lines written since the last time, or the last ones there are.
     fn read(&mut self, path: &Path) -> io::Result<String> {
         if path != self.path {
             self.path = path.to_owned();
@@ -429,7 +436,7 @@ impl Tail {
             // A new log was started.
             Some(at) if at > len => 0,
             Some(at) => at.max(len.saturating_sub(PORTION)),
-            None => len,
+            None => len.saturating_sub(PORTION),
         };
         self.at = Some(at);
         if at == len {
@@ -544,6 +551,12 @@ mod tests {
                  Standard (onglet de réserve \"a\" ; 21e en partant de la gauche, 1e en partant du \
                  haut)",
                 "Pierre (Palier 8)",
+            ),
+            (
+                "Olá, eu gostaria de comprar seu Экспедиция, Путевой камень (Ур. 13) (T13) listado \
+                 por 3 exalted na Conquerors of Wraeclast (aba do baú: \"6\"; posição: esquerda 3, \
+                 topo 10)",
+                "Экспедиция, Путевой камень (Ур. 13) (T13)",
             ),
             (
                 "你好，我想購買 Большая руна железа 標價 3 exalted 在 Standard (倉庫頁 \"a\"; 位置: \
@@ -674,21 +687,28 @@ mod tests {
         };
         let mut d = Deals::default();
         let game = dir.to_str().unwrap().to_owned();
-        assert!(!d.refresh(&game, 0));
+        let sent = seconds("2026/12/25 17:20:01").unwrap();
+        // Much later it is old news.
+        assert!(!d.refresh(&game, sent + PATIENCE) && d.list.is_empty());
+        d.stop();
+        // The program was started two minutes after the message.
+        assert!(d.refresh(&game, sent + 120));
+        assert_eq!((d.list.len(), d.list[0].since), (1, sent));
+        d.close(d.list[0].id);
         let line = log(SELLER) + "\r\n";
         let (a, b) = line.split_at(90);
         add(a);
-        assert!(!d.refresh(&game, 1));
+        assert!(!d.refresh(&game, sent + 121));
         add(b);
-        assert!(d.refresh(&game, 2) && !d.refresh(&game, 3));
+        assert!(d.refresh(&game, sent + 122) && !d.refresh(&game, sent + 123));
         assert_eq!(d.list.len(), 1);
         // The log was cleared.
         fs::write(&file, log(BUYER) + "\r\n").unwrap();
-        assert!(d.refresh(&game, 4));
+        assert!(d.refresh(&game, sent + 124));
         assert_eq!(d.list.len(), 2);
         d.stop();
-        assert!(d.list.is_empty() && !d.refresh(&game, 5));
+        assert!(d.list.is_empty());
         fs::remove_dir_all(&dir).unwrap();
-        assert!(!d.refresh(&game, 6) && d.error.is_some());
+        assert!(!d.refresh(&game, sent) && d.error.is_some());
     }
 }

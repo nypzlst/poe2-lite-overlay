@@ -268,6 +268,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                 header(ui, app);
                 ui.add_space(2.0);
                 deals_line(ui, app);
+                ask_about_deals(ui, app);
                 new_version(ui, app);
                 if let Some(n) = &app.note {
                     ui.colored_label(GOLD, n);
@@ -362,6 +363,26 @@ const DEAL_USE: &str = "Пишешь продавцу, и появляется �
 берёт только запросы на обмен. Ничего не хранит и не отправляет.";
 /// The rest waits until there is room.
 const DEALS: usize = 4;
+
+/// Asked once, where it cannot be missed: the chat is read only after a yes.
+fn ask_about_deals(ui: &mut Ui, app: &mut App) {
+    let c = &mut app.cfg;
+    // The very first minutes have questions enough of their own.
+    if c.deals || c.deals_asked || !c.tried || c.game_dir.is_empty() {
+        return;
+    }
+    ui.label(strong("Показывать окошко личного обмена?", 15.0).color(GOLD));
+    ui.label(small(DEAL_USE));
+    ui.horizontal(|ui| {
+        let (yes, no) = (ui.button("Показывать"), ui.button("Не нужно"));
+        if yes.clicked() || no.clicked() {
+            c.deals = yes.clicked();
+            c.deals_asked = true;
+            app.actions.push(Action::Apply);
+        }
+    });
+    ui.separator();
+}
 
 /// The panel hides the small window; this line leads back to it.
 fn deals_line(ui: &mut Ui, app: &mut App) {
@@ -2404,6 +2425,7 @@ fn settings(ui: &mut Ui, app: &mut App) {
             .checkbox(&mut app.cfg.deals, "Окошко личного обмена")
             .on_hover_text(DEAL_USE)
             .changed();
+        app.cfg.deals_asked |= app.cfg.deals;
         ui.add_space(6.0);
         section(ui, "Клавиши", None);
         for s in Slot::ALL {

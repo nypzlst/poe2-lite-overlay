@@ -91,6 +91,8 @@ pub struct Config {
     pub read_log: bool,
     /// The player allowed looking for trade requests in the chat.
     pub deals: bool,
+    /// The player has said yes or no to that.
+    pub deals_asked: bool,
     /// Where the small window with them has been put.
     pub deals_place: Option<(i32, i32)>,
     pub game_dir: String,
@@ -122,6 +124,7 @@ impl Default for Config {
             auto_update: true,
             read_log: false,
             deals: false,
+            deals_asked: false,
             deals_place: None,
             game_dir: String::new(),
             junk: 5.0,
