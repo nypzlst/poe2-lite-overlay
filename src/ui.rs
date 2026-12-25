@@ -10,6 +10,7 @@ use egui::{
 
 use crate::app::{Action, App, Look, Tab};
 use crate::config::Slot;
+use crate::icons::Icons;
 use crate::item::{Item, Rarity};
 use crate::ninja::Rates;
 use crate::query::{Filter, Tag};
@@ -159,6 +160,46 @@ pub fn money(ex: f64, rates: &Rates) -> String {
     }
 }
 
+/// Trade id of the unit `money` picks.
+fn unit(ex: f64, rates: &Rates) -> &'static str {
+    let d = rates.exalted_per_divine;
+    if d > 0.0 && ex.abs() >= d {
+        "divine"
+    } else {
+        "exalted"
+    }
+}
+
+/// Where icons come from: the paths and the pictures themselves.
+#[derive(Clone, Copy)]
+struct Art<'a>(&'a Icons, Option<&'a Db>);
+
+impl App {
+    fn art(&self) -> Art<'_> {
+        Art(&self.icons, self.db.as_deref())
+    }
+}
+
+/// Takes its space at once, so nothing jumps when the picture arrives.
+fn icon(ui: &mut Ui, art: Art<'_>, id: &str, size: f32) {
+    let Some(path) = art.1.and_then(|d| d.icon(id)) else {
+        return;
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let k = ui.ctx().pixels_per_point();
+    let px = (size * k).round().max(1.0);
+    if let Some(t) = art.0.get(ui.ctx(), id, path, px as usize) {
+        // Whole pixels, or the picture gets blurry.
+        let at = egui::pos2((rect.min.x * k).round() / k, (rect.min.y * k).round() / k);
+        let to = egui::Rect::from_min_size(at, vec2(px / k, px / k));
+        let all = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(t, to, all, Color32::WHITE);
+    }
+}
+
 fn currency<'a>(id: &'a str, db: Option<&'a Db>) -> &'a str {
     match id {
         "exalted" => "возв.",
@@ -279,7 +320,7 @@ fn price(ui: &mut Ui, app: &mut App) {
         ui.add_space(6.0);
         return;
     };
-    item_card(ui, &c.item);
+    item_card(ui, app, &c.item);
     let mut search = false;
     let mut keep = false;
     if let Some(id) = &c.rate_id {
@@ -329,10 +370,15 @@ fn add_button(ui: &mut Ui, added: bool) -> bool {
     ui.add_enabled(!added, egui::Button::new(t)).clicked()
 }
 
-fn item_card(ui: &mut Ui, it: &Item) {
+fn item_card(ui: &mut Ui, app: &App, it: &Item) {
     let color = rarity_color(it.rarity);
     let title = it.name.as_deref().unwrap_or(&it.base);
-    ui.add(Label::new(strong(title, 17.0).color(color)).truncate());
+    ui.horizontal(|ui| {
+        if let Some(id) = &it.currency_id {
+            icon(ui, app.art(), id, 26.0);
+        }
+        ui.add(Label::new(strong(title, 17.0).color(color)).truncate());
+    });
     let mut facts = vec![];
     if it.name.is_some() {
         facts.push(it.base.clone());
@@ -362,7 +408,10 @@ fn rate_card(ui: &mut Ui, app: &App, it: &Item, id: &str) {
         return;
     };
     ui.add_space(4.0);
-    ui.label(strong(money(ex, &app.rates), 24.0).color(GOLD));
+    ui.horizontal(|ui| {
+        icon(ui, app.art(), unit(ex, &app.rates), 28.0);
+        ui.label(strong(money(ex, &app.rates), 24.0).color(GOLD));
+    });
     let other = if ex >= app.rates.exalted_per_divine {
         format!("{} возв. за штуку", num(ex))
     } else {
@@ -578,7 +627,9 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
             match trade::typical(&f.listings, |c| app.rates.exalted(c)) {
                 Some((ex, n)) => {
                     ui.horizontal(|ui| {
-                        ui.label(strong(format!("≈ {}", money(ex, &app.rates)), 20.0).color(GOLD));
+                        ui.label(strong("≈", 20.0).color(GOLD));
+                        icon(ui, app.art(), unit(ex, &app.rates), 24.0);
+                        ui.label(strong(money(ex, &app.rates), 20.0).color(GOLD));
                         ui.label(small(format!("середина {n} дешёвых лотов")));
                     });
                 }
@@ -611,6 +662,7 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
                         rate.map_or(String::new(), |r| format!("{} возв.", num(l.amount * r)));
                     cell(ui, 90.0, small(same));
                     ui.with_layout(ltr(), |ui| {
+                        icon(ui, app.art(), &l.currency, 18.0);
                         let name = currency(&l.currency, app.db.as_deref());
                         ui.add(Label::new(format!("{} {name}", num(l.amount))).truncate())
                             .on_hover_text(&l.title);
@@ -625,7 +677,10 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
 fn stash(ui: &mut Ui, app: &mut App) {
     let r = &app.rates;
     let total = app.stash.total(r);
-    ui.label(strong(money(total, r), 28.0).color(GOLD));
+    ui.horizontal(|ui| {
+        icon(ui, app.art(), unit(total, r), 32.0);
+        ui.label(strong(money(total, r), 28.0).color(GOLD));
+    });
     let mut line = if r.exalted_per_divine > 0.0 && total >= r.exalted_per_divine {
         format!("{} возв.", num(total))
     } else {
@@ -771,6 +826,7 @@ fn counted_tab(ui: &mut Ui, app: &mut App) -> bool {
                 });
                 ui.label(small(t));
                 ui.with_layout(ltr(), |ui| {
+                    icon(ui, app.art(), cur, 20.0);
                     ui.add(Label::new(RichText::new(name).size(13.0)).truncate());
                 });
             });
@@ -796,6 +852,7 @@ fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
     )));
     let mut changed = false;
     let mut remove = None;
+    let art = Art(&app.icons, app.db.as_deref());
     for (i, k) in app.stash.items.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             changed |= ui
@@ -824,11 +881,15 @@ fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
                         currency: c,
                     } => {
                         ui.label(small(currency(c, app.db.as_deref())));
+                        icon(ui, art, c, 18.0);
                         let w = number(amount).speed(0.1).range(0.0..=1e7).max_decimals(2);
                         changed |= ui.add_sized(vec2(60.0, 22.0), w).changed();
                     }
                 }
                 ui.with_layout(ltr(), |ui| {
+                    if let Price::Rate(id) = &k.price {
+                        icon(ui, art, id, 20.0);
+                    }
                     let r = ui.add(Label::new(RichText::new(&k.title).size(13.0)).truncate());
                     r.on_hover_text(format!("Добавлено: {}", ago(k.added)));
                 });
@@ -898,12 +959,12 @@ fn rates(ui: &mut Ui, app: &mut App) {
     }
     let Some(db) = app.db.clone() else { return };
     let want = app.rate_filter.to_lowercase().replace('ё', "е");
-    let mut rows: Vec<(&str, f64)> = app
+    let mut rows: Vec<(&str, f64, &str)> = app
         .rates
         .divine
         .iter()
-        .filter_map(|(id, d)| Some((db.currency_name(id)?, *d)))
-        .filter(|(n, _)| want.is_empty() || n.to_lowercase().replace('ё', "е").contains(&want))
+        .filter_map(|(id, d)| Some((db.currency_name(id)?, *d, id.as_str())))
+        .filter(|(n, ..)| want.is_empty() || n.to_lowercase().replace('ё', "е").contains(&want))
         .collect();
     rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
     if rows.is_empty() && !app.rates_busy {
@@ -914,7 +975,7 @@ fn rates(ui: &mut Ui, app: &mut App) {
         .max_height(h)
         .show_rows(ui, 20.0, rows.len(), |ui, range| {
             ui.set_width(ui.available_width());
-            for (name, d) in &rows[range] {
+            for (name, d, id) in &rows[range] {
                 ui.horizontal(|ui| {
                     ui.set_height(20.0);
                     ui.with_layout(rtl(), |ui| {
@@ -924,6 +985,7 @@ fn rates(ui: &mut Ui, app: &mut App) {
                                 .color(GOLD),
                         );
                         ui.with_layout(ltr(), |ui| {
+                            icon(ui, app.art(), id, 20.0);
                             ui.add(Label::new(RichText::new(*name).size(13.0)).truncate());
                         });
                     });

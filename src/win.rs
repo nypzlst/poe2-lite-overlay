@@ -49,6 +49,7 @@ const WM_FOREGROUND: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const TIMER_PAINT: usize = 1;
 const TIMER_COPY: usize = 2;
+const TIMER_RELEASE: usize = 3;
 const HOTKEY_ESC: i32 = 100;
 /// Clipboard text of an item never comes near this.
 const MAX_CLIP: usize = 64 * 1024;
@@ -132,6 +133,8 @@ struct Host {
     hotkeys: bool,
     /// Copy requested from the game; `true` = add the item to the stash.
     copying: Option<bool>,
+    /// Keys we still have to let go of.
+    release: Vec<(VIRTUAL_KEY, bool)>,
     origin: (i32, i32),
     scale: f32,
     cursor: egui::CursorIcon,
@@ -206,6 +209,7 @@ pub fn run() {
             visible: false,
             hotkeys: false,
             copying: None,
+            release: vec![],
             origin: (0, 0),
             scale: 1.0,
             cursor: egui::CursorIcon::Default,
@@ -358,6 +362,10 @@ impl Host {
                 self.app.check = None;
                 self.app.tab = Tab::Price;
                 self.show(after);
+            }
+            WM_TIMER if w == TIMER_RELEASE => {
+                unsafe { KillTimer(self.hwnd, TIMER_RELEASE) };
+                send_keys(&std::mem::take(&mut self.release));
             }
             WM_TIMER if w == TIMER_PAINT => {
                 unsafe { KillTimer(self.hwnd, TIMER_PAINT) };
@@ -638,8 +646,12 @@ impl Host {
     }
 
     /// Asks the game to copy the item under the cursor: one key press by the
-    /// player, one Ctrl+Alt+C sent, one clipboard read.
+    /// player, one Ctrl+C sent, one clipboard read.
+    ///
+    /// Alt must stay out of it: the game pins the item description for as long
+    /// as it believes Alt is held. Since 1.0 the text is detailed without it.
     fn copy_item(&mut self, add: bool) {
+        let held = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
         unsafe {
             if self.copying.is_some() || GetForegroundWindow() != self.game || self.game.is_null() {
                 return;
@@ -647,40 +659,19 @@ impl Host {
             self.copying = Some(add);
             AddClipboardFormatListener(self.hwnd);
             SetTimer(self.hwnd, TIMER_COPY, 700, None);
-
-            let held = |vk: VIRTUAL_KEY| GetAsyncKeyState(i32::from(vk)) < 0;
-            let mut keys = vec![];
-            if held(VK_SHIFT) {
-                keys.push((VK_SHIFT, false));
-            }
-            let extra: Vec<_> = [VK_CONTROL, VK_MENU]
-                .into_iter()
-                .filter(|k| !held(*k))
-                .collect();
-            keys.extend(extra.iter().map(|k| (*k, true)));
-            keys.extend([(0x43, true), (0x43, false)]);
-            keys.extend(extra.iter().rev().map(|k| (*k, false)));
-            let input: Vec<INPUT> = keys
-                .into_iter()
-                .map(|(vk, press)| INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16,
-                            dwFlags: if press { 0 } else { KEYEVENTF_KEYUP },
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                })
-                .collect();
-            SendInput(
-                input.len() as u32,
-                input.as_ptr(),
-                size_of::<INPUT>() as i32,
-            );
         }
+        let mut keys = vec![];
+        if held(VK_SHIFT) {
+            keys.push((VK_SHIFT, false));
+        }
+        if !held(VK_CONTROL) {
+            keys.push((VK_CONTROL, true));
+            // The game misses a release that comes in the same instant.
+            self.release = vec![(VK_CONTROL, false)];
+            unsafe { SetTimer(self.hwnd, TIMER_RELEASE, 20, None) };
+        }
+        keys.extend([(0x43, true), (0x43, false)]);
+        send_keys(&keys);
     }
 
     fn stop_copying(&mut self) {
@@ -711,12 +702,17 @@ impl Host {
         let Some((x, y, _, h)) = self.game_rect() else {
             return;
         };
-        if self.visible {
+        let w = (h as f32 * SIDE) as i32;
+        // Step aside only if the panel was dragged over the stash: hiding it
+        // every time would be a visible blink.
+        let (left, top) = self.origin;
+        let covers =
+            left < x + w && left + self.surface.w > x && top < y + h && top + self.surface.h > y;
+        if self.visible && covers {
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
             // The desktop needs a couple of frames to really drop it.
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let w = (h as f32 * SIDE) as i32;
         let shot = grab(x, y, w, h);
         self.app.tab_picture(&vision::Picture {
             width: w as usize,
@@ -972,6 +968,29 @@ impl Host {
         {
             self.origin = (r.left, r.top);
         }
+    }
+}
+
+/// Virtual key and whether it goes down.
+fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
+    let input: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, press)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 },
+                    dwFlags: if press { 0 } else { KEYEVENTF_KEYUP },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+        .collect();
+    if !input.is_empty() {
+        let size = size_of::<INPUT>() as i32;
+        unsafe { SendInput(input.len() as u32, input.as_ptr(), size) };
     }
 }
 

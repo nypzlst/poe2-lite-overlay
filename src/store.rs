@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use crate::http::Client;
 use crate::statdb::{Db, Groups, RawItem, RawStat, RawStatic};
 use crate::trade;
+use crate::vision::Picture;
 
 const DICT_AGE: Duration = Duration::from_secs(24 * 3600);
 
@@ -52,16 +53,38 @@ pub fn save<T: Serialize>(name: &str, value: &T) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+/// Keeps the last unrecognised screenshot so that a problem can be looked into.
+pub fn save_picture(name: &str, p: &Picture) -> io::Result<()> {
+    let size = (p.pixels.len() * 4) as u32;
+    let mut b = Vec::with_capacity(54 + size as usize);
+    b.extend(b"BM");
+    for v in [54 + size, 0, 54, 40, p.width as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend((-(p.height as i32)).to_le_bytes()); // top-down rows
+    b.extend((1u32 | 32 << 16).to_le_bytes()); // one plane, 32 bits
+    for v in [0, size, 0, 0, 0, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(p.pixels.iter().flat_map(|c| c.to_le_bytes()));
+    fs::write(dir().join(name), b)
+}
+
 fn fresh(name: &str) -> bool {
     fs::metadata(dir().join(name))
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().unwrap_or_default() < DICT_AGE)
 }
 
-fn dictionary<T: DeserializeOwned + Serialize>(http: &Client, kind: &str) -> Result<T, String> {
+/// `usable` tells whether a cached copy has everything this version needs.
+fn dictionary<T: DeserializeOwned + Serialize>(
+    http: &Client,
+    kind: &str,
+    usable: fn(&T) -> bool,
+) -> Result<T, String> {
     let name = format!("{kind}.json");
     if fresh(&name)
-        && let Some(v) = load(&name)
+        && let Some(v) = load(&name).filter(usable)
     {
         return Ok(v);
     }
@@ -86,9 +109,15 @@ fn dictionary<T: DeserializeOwned + Serialize>(http: &Client, kind: &str) -> Res
 }
 
 pub fn load_db(http: &Client) -> Result<Db, String> {
-    let stats: Groups<RawStat> = dictionary(http, "stats")?;
-    let items: Groups<RawItem> = dictionary(http, "items")?;
-    let names: Groups<RawStatic> = dictionary(http, "static")?;
+    let stats: Groups<RawStat> = dictionary(http, "stats", |_| true)?;
+    let items: Groups<RawItem> = dictionary(http, "items", |_| true)?;
+    // Copies saved before icons were added have no image paths.
+    let names: Groups<RawStatic> = dictionary(http, "static", |g: &Groups<RawStatic>| {
+        g.result
+            .iter()
+            .flat_map(|g| &g.entries)
+            .any(|e| e.image.is_some())
+    })?;
     let db = Db::new(stats, items, names);
     if db.is_empty() {
         Err("База свойств пуста".into())

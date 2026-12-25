@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 /// Slot positions were measured at this window height; the UI scales with it.
-const BASE: f32 = 1067.0;
+const BASE: f32 = 1080.0;
 const GW: usize = 8;
 const GH: usize = 12;
 /// Brightness from which a pixel can belong to a digit. Low values glue
@@ -21,43 +21,43 @@ const MAYBE: f32 = 0.6;
 
 /// Centre of every slot and the trade id of the currency it holds.
 pub const SLOTS: [(i32, i32, &str); 37] = [
-    (41, 167, "transmute"),
-    (102, 167, "greater-orb-of-transmutation"),
-    (163, 167, "perfect-orb-of-transmutation"),
-    (41, 235, "aug"),
-    (102, 235, "greater-orb-of-augmentation"),
-    (163, 235, "perfect-orb-of-augmentation"),
-    (41, 303, "regal"),
-    (102, 303, "greater-regal-orb"),
-    (163, 303, "perfect-regal-orb"),
-    (41, 370, "exalted"),
-    (102, 370, "greater-exalted-orb"),
-    (163, 370, "perfect-exalted-orb"),
-    (41, 438, "chaos"),
-    (102, 438, "greater-chaos-orb"),
-    (163, 438, "perfect-chaos-orb"),
-    (244, 167, "alch"),
-    (312, 167, "vaal"),
-    (379, 167, "annul"),
-    (244, 235, "chance"),
-    (312, 235, "fracturing-orb"),
-    (379, 235, "divine"),
-    (278, 303, "mirror"),
-    (346, 303, "hinekoras-lock"),
-    (459, 167, "lesser-jewellers-orb"),
-    (521, 167, "greater-jewellers-orb"),
-    (581, 167, "perfect-jewellers-orb"),
-    (581, 235, "artificers"),
-    (447, 323, "etcher"),
-    (514, 323, "scrap"),
-    (581, 323, "whetstone"),
-    (514, 391, "bauble"),
-    (581, 391, "gcp"),
-    (581, 478, "wisdom"),
-    (210, 566, "transmutation-shard"),
-    (278, 566, "regal-shard"),
-    (345, 566, "chance-shard"),
-    (412, 566, "artificers-shard"),
+    (63, 179, "transmute"),
+    (124, 179, "greater-orb-of-transmutation"),
+    (185, 179, "perfect-orb-of-transmutation"),
+    (63, 247, "aug"),
+    (124, 247, "greater-orb-of-augmentation"),
+    (185, 247, "perfect-orb-of-augmentation"),
+    (63, 315, "regal"),
+    (124, 315, "greater-regal-orb"),
+    (185, 315, "perfect-regal-orb"),
+    (63, 382, "exalted"),
+    (124, 382, "greater-exalted-orb"),
+    (185, 382, "perfect-exalted-orb"),
+    (63, 450, "chaos"),
+    (124, 450, "greater-chaos-orb"),
+    (185, 450, "perfect-chaos-orb"),
+    (266, 179, "alch"),
+    (334, 179, "vaal"),
+    (401, 179, "annul"),
+    (266, 247, "chance"),
+    (334, 247, "fracturing-orb"),
+    (401, 247, "divine"),
+    (300, 315, "mirror"),
+    (368, 315, "hinekoras-lock"),
+    (481, 179, "lesser-jewellers-orb"),
+    (543, 179, "greater-jewellers-orb"),
+    (603, 179, "perfect-jewellers-orb"),
+    (603, 247, "artificers"),
+    (469, 335, "etcher"),
+    (536, 335, "scrap"),
+    (603, 335, "whetstone"),
+    (536, 403, "bauble"),
+    (603, 403, "gcp"),
+    (603, 490, "wisdom"),
+    (232, 578, "transmutation-shard"),
+    (300, 578, "regal-shard"),
+    (367, 578, "chance-shard"),
+    (434, 578, "artificers-shard"),
 ];
 
 pub struct Picture {
@@ -250,13 +250,14 @@ impl Reader {
 
     /// `None` when the picture does not show the currency tab.
     pub fn read(&self, p: &Picture) -> Option<Vec<Reading>> {
-        if p.width == 0 || p.height == 0 || !layout_matches(p) {
+        if p.width == 0 || p.height == 0 {
             return None;
         }
+        let (dx, dy) = locate(p)?;
         Some(
             SLOTS
                 .iter()
-                .filter_map(|&(x, y, id)| self.slot(p, x, y, id))
+                .filter_map(|&(x, y, id)| self.slot(p, x + dx, y + dy, id))
                 .collect(),
         )
     }
@@ -355,18 +356,44 @@ fn outlined(p: &Patch<'_>, b: &Blob) -> bool {
     rim.iter().filter(|v| **v < 60).count() * 4 >= rim.len() * 3
 }
 
-/// Every slot has a frame that is brighter than the slot's dark corner.
-fn layout_matches(p: &Picture) -> bool {
+/// How far the tab may sit from where it is expected.
+const SLACK: i32 = 6;
+
+/// Brightness of a slot's four frame lines above the dark area inside it.
+fn frame(p: &Picture, k: f32, x: i32, y: i32) -> [i32; 4] {
+    let light = |x, y, w, h| Patch::cut(p, k, x, y, w, h).brightness() as i32;
+    let inside = light(x - 26, y - 25, 3, 3);
+    [
+        light(x - 29, y - 18, 2, 36),
+        light(x + 28, y - 18, 1, 36),
+        light(x - 18, y - 29, 36, 2),
+        light(x - 18, y + 28, 36, 1),
+    ]
+    .map(|v| v - inside)
+}
+
+/// Finds the tab by the frames of its slots. Returns its shift from the
+/// expected place, or `None` if this is some other screen.
+fn locate(p: &Picture) -> Option<(i32, i32)> {
     let k = p.height as f32 / BASE;
-    let ok = SLOTS
+    let score = |dx: i32, dy: i32| -> i32 {
+        let lines = SLOTS
+            .iter()
+            .flat_map(|&(x, y, _)| frame(p, k, x + dx, y + dy));
+        lines.map(|v| v.clamp(-150, 150)).sum()
+    };
+    let (dx, dy) = (-SLACK..=SLACK)
+        .flat_map(|dy| (-SLACK..=SLACK).map(move |dx| (dx, dy)))
+        .max_by_key(|&(dx, dy)| (score(dx, dy), -(dx.abs() + dy.abs())))?;
+    let framed = SLOTS
         .iter()
         .filter(|&&(x, y, _)| {
-            let frame = Patch::cut(p, k, x - 30, y - 18, 3, 36).brightness();
-            let inside = Patch::cut(p, k, x - 25, y - 25, 4, 4).brightness();
-            frame > inside + 25
+            let lines = frame(p, k, x + dx, y + dy);
+            lines.iter().filter(|v| **v > 20).count() >= 3
         })
         .count();
-    ok * 4 >= SLOTS.len() * 3
+    // A tooltip or the cursor may cover a few slots.
+    (framed * 4 >= SLOTS.len() * 3).then_some((dx, dy))
 }
 
 #[cfg(test)]
@@ -391,17 +418,18 @@ mod tests {
     fn tab(height: usize, counts: &[(usize, u32)]) -> Picture {
         let k = height as f32 / BASE;
         let r = Reader::new(vec![]);
-        let (w, h) = (660, BASE as usize);
+        let (w, h) = (670, BASE as usize);
         let mut base = vec![[14u8, 12, 10]; w * h];
         let mut set = |x: i32, y: i32, c: [u8; 3]| base[y as usize * w + x as usize] = c;
         for (i, &(cx, cy, _)) in SLOTS.iter().enumerate() {
-            for d in -30..=30 {
+            for d in -29..=28 {
                 for (x, y) in [
-                    (cx - 30, cy + d),
                     (cx - 29, cy + d),
-                    (cx + 29, cy + d),
-                    (cx + d, cy - 30),
-                    (cx + d, cy + 29),
+                    (cx - 28, cy + d),
+                    (cx + 28, cy + d),
+                    (cx + d, cy - 29),
+                    (cx + d, cy - 28),
+                    (cx + d, cy + 28),
                 ] {
                     set(x, y, [86, 76, 58]);
                 }
@@ -445,7 +473,7 @@ mod tests {
     #[test]
     fn reads_every_digit_at_common_resolutions() {
         let want = [(0, 75), (3, 143), (12, 609), (20, 8), (33, 2)];
-        for h in [1067, 1080, 1440, 2160] {
+        for h in [1080, 1200, 1440, 2160] {
             let got = Reader::new(vec![]).read(&tab(h, &want)).expect("tab");
             let got: Vec<_> = got.iter().map(|r| (r.id, r.count)).collect();
             let want: Vec<_> = want.iter().map(|(s, n)| (SLOTS[*s].2, *n)).collect();
@@ -457,8 +485,8 @@ mod tests {
     fn other_screens_are_refused() {
         let blank = Picture {
             width: 660,
-            height: 1067,
-            pixels: vec![0xff20_2020; 660 * 1067],
+            height: 1080,
+            pixels: vec![0xff20_2020; 660 * 1080],
         };
         assert!(Reader::new(vec![]).read(&blank).is_none());
     }
@@ -467,7 +495,7 @@ mod tests {
     fn learns_from_a_correction() {
         let mut r = Reader::new(vec![]);
         r.known.retain(|g| g.digit != 6);
-        let pic = tab(1067, &[(0, 6)]);
+        let pic = tab(1080, &[(0, 6)]);
         let first = r.read(&pic).unwrap();
         assert!(first.is_empty() || !first[0].sure || first[0].count != 6);
         if let Some(f) = first.first() {
@@ -478,19 +506,44 @@ mod tests {
         }
     }
 
+    fn shifted(p: &Picture, dx: i32, dy: i32) -> Picture {
+        let (w, h) = (p.width as i32, p.height as i32);
+        let at = |x: i32, y: i32| {
+            p.pixels[((y - dy).clamp(0, h - 1) * w + (x - dx).clamp(0, w - 1)) as usize]
+        };
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        Picture {
+            pixels: pixels.map(|(x, y)| at(x, y)).collect(),
+            ..*p
+        }
+    }
+
+    fn local(name: &str) -> Option<Picture> {
+        let raw = std::fs::read(format!("tests/local/{name}.raw")).ok()?;
+        let n = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+        Some(Picture {
+            width: n(0) as usize,
+            height: n(4) as usize,
+            pixels: (8..raw.len()).step_by(4).map(n).collect(),
+        })
+    }
+
+    #[test]
+    fn finds_a_shifted_tab() {
+        let pic = tab(1080, &[(0, 75), (20, 8)]);
+        for (dx, dy) in [(0, 0), (5, -4), (-3, 6)] {
+            assert_eq!(locate(&shifted(&pic, dx, dy)), Some((dx, dy)));
+        }
+        // Too far away to be the same layout.
+        assert_eq!(locate(&shifted(&pic, 22, 12)), None);
+    }
+
     /// The author's own screenshot is not in the repository; the check runs
     /// only where the file exists.
     #[test]
     fn real_screenshot() {
-        let Ok(raw) = std::fs::read("tests/local/tab.raw") else {
+        let Some(pic) = local("tab") else {
             return;
-        };
-        let n = |i: usize| u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
-        let pixels = (8..raw.len()).step_by(4).map(n).collect();
-        let pic = Picture {
-            width: n(0) as usize,
-            height: n(4) as usize,
-            pixels,
         };
         let got = Reader::new(vec![]).read(&pic).expect("tab");
         let list: Vec<_> = got.iter().map(|r| (r.id, r.count)).collect();
@@ -519,5 +572,18 @@ mod tests {
         ];
         assert_eq!(list, want);
         assert!(got.iter().all(|r| r.sure), "{got:?}");
+        println!("сдвиг {:?}", locate(&pic));
+        for (dx, dy) in [(3, 2), (-4, -3)] {
+            let moved = Reader::new(vec![])
+                .read(&shifted(&pic, dx, dy))
+                .expect("tab");
+            let moved: Vec<_> = moved.iter().map(|r| (r.id, r.count)).collect();
+            assert_eq!(moved, want);
+        }
+        for i in 0..8 {
+            if let Some(other) = local(&format!("other{i}")) {
+                assert_eq!(locate(&other), None, "other{i}");
+            }
+        }
     }
 }

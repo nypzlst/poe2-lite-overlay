@@ -1,4 +1,4 @@
-//! Parser for the item text the Russian client copies on Ctrl+C / Ctrl+Alt+C.
+//! Parser for the item text the Russian client copies on Ctrl+C.
 
 use crate::statdb::{Db, Kind, StatMatch};
 use crate::text::{first_number, name_key};

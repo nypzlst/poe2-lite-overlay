@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::config::{Config, Slot};
 use crate::http::Client;
+use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
 use crate::ninja::Rates;
 use crate::query::Search;
@@ -52,11 +53,12 @@ enum Job {
 }
 
 enum Reply {
-    Db(Result<Db, String>),
+    Db(Result<Arc<Db>, String>),
     Leagues(Result<Vec<String>, String>),
     Searched(u64, Result<Found, Error>),
     Lots(Result<Found, Error>),
     Rates(Result<Rates, String>),
+    Icon(Loaded),
 }
 
 pub enum Look {
@@ -101,6 +103,7 @@ pub struct App {
     pub check: Option<Check>,
     pub note: Option<String>,
     pub stash: Stash,
+    pub icons: Icons,
     pub lots: Look,
     pub rate_filter: String,
     /// Waiting for a new key combination for this slot.
@@ -128,6 +131,13 @@ impl App {
             let (out, wake) = (reply_to.clone(), wake.clone());
             thread::spawn(move || worker(&inbox, &out, &*wake));
         }
+        let icons = {
+            let (out, wake) = (reply_to.clone(), wake.clone());
+            Icons::new(move |i| {
+                let _ = out.send(Reply::Icon(i));
+                wake();
+            })
+        };
         let cfg: Config = store::load("config.json").unwrap_or_default();
         let rates: Rates = store::load("rates.json").unwrap_or_default();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
@@ -144,6 +154,7 @@ impl App {
             check: None,
             note: None,
             stash,
+            icons,
             lots: Look::Idle,
             rate_filter: String::new(),
             rebinding: None,
@@ -168,7 +179,7 @@ impl App {
             any = true;
             match r {
                 Reply::Db(Ok(db)) => {
-                    self.db = Some(Arc::new(db));
+                    self.db = Some(db);
                     self.db_error = None;
                     if let Some((text, add)) = self.waiting_text.take() {
                         self.item_text(&text, add);
@@ -191,6 +202,7 @@ impl App {
                         }
                     }
                 }
+                Reply::Icon(i) => self.icons.put(i),
                 Reply::Lots(r) => self.lots = Look::from(r),
                 Reply::Rates(r) => {
                     self.rates_busy = false;
@@ -379,7 +391,10 @@ impl App {
         self.tab = Tab::Stash;
         self.want_rates();
         let Some(got) = self.reader.read(p) else {
-            self.note = Some("Не вижу валютной вкладки. Открой её и убери курсор с ячеек.".into());
+            self.note = Some(
+                "Не вижу валютной вкладки. Открой её, убери курсор с ячеек и нажми ещё раз.".into(),
+            );
+            let _ = store::save_picture("last-shot.bmp", p);
             return;
         };
         let doubtful = got.iter().filter(|r| !r.sure).count();
@@ -435,7 +450,7 @@ fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + 
             (Ok(c), Job::Dictionaries) => {
                 vec![
                     Reply::Leagues(store::leagues(c)),
-                    Reply::Db(store::load_db(c)),
+                    Reply::Db(store::load_db(c).map(Arc::new)),
                 ]
             }
             (Ok(c), Job::Search { id, league, body }) => {

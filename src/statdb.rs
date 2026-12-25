@@ -64,6 +64,8 @@ pub struct RawStatic {
     pub id: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 struct Stat {
@@ -93,6 +95,7 @@ pub struct Db {
     /// Currency name (lower-case) -> trade id.
     currency: HashMap<String, String>,
     currency_names: HashMap<String, String>,
+    icons: HashMap<String, String>,
 }
 
 /// Words that flip the sign of a stat: the site stores only one form.
@@ -140,6 +143,9 @@ impl Db {
                 db.currency
                     .entry(text::name_key(&e.text))
                     .or_insert(e.id.clone());
+                if let Some(i) = e.image {
+                    db.icons.entry(e.id.clone()).or_insert(i);
+                }
                 db.currency_names.entry(e.id).or_insert(e.text);
             }
         }
@@ -156,6 +162,11 @@ impl Db {
 
     pub fn currency_name(&self, id: &str) -> Option<&str> {
         self.currency_names.get(id).map(String::as_str)
+    }
+
+    /// Path of the icon on the game's CDN.
+    pub fn icon(&self, id: &str) -> Option<&str> {
+        self.icons.get(id).map(String::as_str)
     }
 
     /// Exact base type, or the longest one contained in a magic item's name.

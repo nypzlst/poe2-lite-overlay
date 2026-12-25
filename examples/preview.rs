@@ -58,8 +58,13 @@ impl Shot {
     }
 
     fn save(&mut self, app: &mut App, name: &str) {
-        for _ in 0..3 {
-            self.frame(app, vec![], None);
+        self.frame(app, vec![], None);
+        // Icons arrive in the background.
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            if app.poll() {
+                self.frame(app, vec![], None);
+            }
         }
         self.frame(app, vec![], Some(name));
     }
