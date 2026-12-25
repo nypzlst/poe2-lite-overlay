@@ -1,0 +1,457 @@
+//! Program state. Knows nothing about windows: the host feeds it events and
+//! carries out the `Action`s it leaves behind.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::config::{Config, Slot};
+use crate::http::Client;
+use crate::item::{self, Item};
+use crate::ninja::Rates;
+use crate::query::Search;
+use crate::stash::{Kept, Price, Shot, Stash};
+use crate::statdb::Db;
+use crate::store;
+use crate::trade::{self, Error, Found, Trade};
+use crate::vision::{Picture, Reader, Reading};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Price,
+    Stash,
+    Rates,
+    Settings,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Close,
+    Drag,
+    Open(String),
+    /// Settings changed: save them and register the hotkeys again.
+    Apply,
+    Autostart(bool),
+    Quit,
+}
+
+enum Job {
+    Dictionaries,
+    Search {
+        id: u64,
+        league: String,
+        body: Value,
+    },
+    Lots {
+        league: String,
+        account: String,
+    },
+}
+
+enum Reply {
+    Db(Result<Db, String>),
+    Leagues(Result<Vec<String>, String>),
+    Searched(u64, Result<Found, Error>),
+    Lots(Result<Found, Error>),
+    Rates(Result<Rates, String>),
+}
+
+pub enum Look {
+    Idle,
+    Busy,
+    Done(Found),
+    Wait(Instant),
+    Failed(String),
+}
+
+impl Look {
+    fn from(r: Result<Found, Error>) -> Self {
+        match r {
+            Ok(f) => Self::Done(f),
+            Err(Error::Wait(s)) => Self::Wait(Instant::now() + Duration::from_secs(s)),
+            Err(Error::Other(e)) => Self::Failed(e),
+        }
+    }
+}
+
+pub struct Check {
+    id: u64,
+    pub item: Item,
+    pub search: Search,
+    pub look: Look,
+    /// Bulk goods are priced by poe.ninja without asking the trade site.
+    pub rate_id: Option<String>,
+    pub added: bool,
+    /// Goes to the stash as soon as its price is known.
+    add: bool,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub tab: Tab,
+    pub db: Option<Arc<Db>>,
+    pub db_error: Option<String>,
+    pub leagues: Vec<String>,
+    pub rates: Rates,
+    pub rates_busy: bool,
+    pub rates_error: Option<String>,
+    pub check: Option<Check>,
+    pub note: Option<String>,
+    pub stash: Stash,
+    pub lots: Look,
+    pub rate_filter: String,
+    /// Waiting for a new key combination for this slot.
+    pub rebinding: Option<Slot>,
+    pub autostart: bool,
+    pub actions: Vec<Action>,
+    pub today: fn() -> String,
+    reader: Reader,
+    /// Digits of the last screenshot, for learning from corrections.
+    readings: Vec<Reading>,
+    waiting_text: Option<(String, bool)>,
+    next_id: u64,
+    jobs: Sender<Job>,
+    replies: Receiver<Reply>,
+    reply_to: Sender<Reply>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl App {
+    pub fn new(today: fn() -> String, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (jobs, inbox) = mpsc::channel();
+        let (reply_to, replies) = mpsc::channel();
+        {
+            let (out, wake) = (reply_to.clone(), wake.clone());
+            thread::spawn(move || worker(&inbox, &out, &*wake));
+        }
+        let cfg: Config = store::load("config.json").unwrap_or_default();
+        let rates: Rates = store::load("rates.json").unwrap_or_default();
+        let stash: Stash = store::load("stash.json").unwrap_or_default();
+        let _ = jobs.send(Job::Dictionaries);
+        Self {
+            cfg,
+            tab: Tab::Price,
+            db: None,
+            db_error: None,
+            leagues: vec![],
+            rates,
+            rates_busy: false,
+            rates_error: None,
+            check: None,
+            note: None,
+            stash,
+            lots: Look::Idle,
+            rate_filter: String::new(),
+            rebinding: None,
+            autostart: false,
+            actions: vec![],
+            today,
+            reader: Reader::new(store::load("digits.json").unwrap_or_default()),
+            readings: vec![],
+            waiting_text: None,
+            next_id: 0,
+            jobs,
+            replies,
+            reply_to,
+            wake,
+        }
+    }
+
+    /// Called when the worker announced something. True if a repaint is due.
+    pub fn poll(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(r) = self.replies.try_recv() {
+            any = true;
+            match r {
+                Reply::Db(Ok(db)) => {
+                    self.db = Some(Arc::new(db));
+                    self.db_error = None;
+                    if let Some((text, add)) = self.waiting_text.take() {
+                        self.item_text(&text, add);
+                    }
+                }
+                Reply::Db(Err(e)) => self.db_error = Some(e),
+                Reply::Leagues(Ok(l)) => {
+                    // A finished league disappears from the list.
+                    if !l.contains(&self.cfg.league) {
+                        self.set_league(l[0].clone());
+                    }
+                    self.leagues = l;
+                }
+                Reply::Leagues(Err(e)) => self.db_error = Some(e),
+                Reply::Searched(id, r) => {
+                    if let Some(c) = self.check.as_mut().filter(|c| c.id == id) {
+                        c.look = Look::from(r);
+                        if std::mem::take(&mut c.add) {
+                            self.keep_checked();
+                        }
+                    }
+                }
+                Reply::Lots(r) => self.lots = Look::from(r),
+                Reply::Rates(r) => {
+                    self.rates_busy = false;
+                    match r {
+                        Ok(r) if r.league == self.cfg.league => {
+                            self.rates = r;
+                            self.rates_error = None;
+                            let _ = store::save("rates.json", &self.rates);
+                            self.stash_changed();
+                            if let Some((text, add)) = self.waiting_text.take() {
+                                self.item_text(&text, add);
+                            }
+                        }
+                        Ok(_) => self.want_rates(),
+                        Err(e) => {
+                            self.rates_error = Some(e);
+                            if self.db.is_some() && self.waiting_text.take().is_some() {
+                                self.note = Some("Курсы не загрузились, попробуй ещё раз".into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    pub fn retry_dictionaries(&mut self) {
+        self.db_error = None;
+        let _ = self.jobs.send(Job::Dictionaries);
+    }
+
+    pub fn set_league(&mut self, league: String) {
+        self.cfg.league = league;
+        if self.rates.league != self.cfg.league {
+            self.rates = store::load("rates.json")
+                .filter(|r: &Rates| r.league == self.cfg.league)
+                .unwrap_or_default();
+        }
+        // Every league has its own stash; park the old one on disk.
+        if !self.stash.league.is_empty() && self.stash.league != self.cfg.league {
+            let _ = store::save(&stash_file(&self.stash.league), &self.stash);
+            self.stash = store::load(&stash_file(&self.cfg.league)).unwrap_or_default();
+        }
+        self.stash.league.clone_from(&self.cfg.league);
+        self.actions.push(Action::Apply);
+        self.want_rates();
+    }
+
+    /// Refreshes the rates if they are older than an hour. Only called on
+    /// user actions, so an idle overlay never touches the network.
+    pub fn want_rates(&mut self) {
+        if self.rates_busy || self.cfg.league.is_empty() || self.rates.fresh(&self.cfg.league) {
+            return;
+        }
+        self.rates_busy = true;
+        let (league, out, wake) = (
+            self.cfg.league.clone(),
+            self.reply_to.clone(),
+            self.wake.clone(),
+        );
+        thread::spawn(move || {
+            let r = Client::new().and_then(|c| Rates::load(&c, &league));
+            let _ = out.send(Reply::Rates(r));
+            wake();
+        });
+    }
+
+    /// Item text arrived from the clipboard.
+    pub fn item_text(&mut self, text: &str, add: bool) {
+        self.note = None;
+        self.tab = Tab::Price;
+        let Some(db) = self.db.clone() else {
+            self.waiting_text = Some((text.to_owned(), add));
+            self.note = Some("Загружаю базу свойств…".into());
+            return;
+        };
+        self.want_rates();
+        let Some(item) = item::parse(text, &db) else {
+            self.check = None;
+            self.note = Some("Не получилось разобрать предмет".into());
+            return;
+        };
+        if item.currency_id.is_some() && self.rates_busy && self.rates.divine.is_empty() {
+            self.check = None;
+            self.waiting_text = Some((text.to_owned(), add));
+            self.note = Some("Загружаю курсы…".into());
+            return;
+        }
+        self.next_id += 1;
+        let search = Search::new(&item, self.cfg.min_percent);
+        self.check = Some(Check {
+            id: self.next_id,
+            item,
+            search,
+            look: Look::Idle,
+            rate_id: None,
+            added: false,
+            add,
+        });
+        self.match_rate();
+        let by_rate = self.check.as_ref().is_some_and(|c| c.rate_id.is_some());
+        if by_rate {
+            if add {
+                self.keep_checked();
+                self.tab = Tab::Stash;
+            }
+        } else if self.cfg.auto_search || add {
+            self.run_search();
+        }
+    }
+
+    fn match_rate(&mut self) {
+        if let Some(c) = &mut self.check {
+            c.rate_id = c
+                .item
+                .currency_id
+                .clone()
+                .filter(|id| self.rates.exalted(id).is_some());
+        }
+    }
+
+    pub fn run_search(&mut self) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let Some(c) = &mut self.check else { return };
+        c.id = id;
+        c.look = Look::Busy;
+        let body = c.search.body(self.cfg.status());
+        let _ = self.jobs.send(Job::Search {
+            id,
+            league: self.cfg.league.clone(),
+            body,
+        });
+    }
+
+    pub fn load_lots(&mut self) {
+        self.lots = Look::Busy;
+        let (league, account) = (self.cfg.league.clone(), self.cfg.account.trim().to_owned());
+        let _ = self.jobs.send(Job::Lots { league, account });
+    }
+
+    /// Typical price of the current search: exalted orbs and sample size.
+    pub fn typical(&self) -> Option<(f64, usize)> {
+        let Look::Done(f) = &self.check.as_ref()?.look else {
+            return None;
+        };
+        trade::typical(&f.listings, |c| self.rates.exalted(c))
+    }
+
+    /// Adds the checked item to the stash total.
+    pub fn keep_checked(&mut self) {
+        let typical = self.typical();
+        let per_div = self.rates.exalted_per_divine;
+        let Some(c) = &mut self.check else { return };
+        let price = match (&c.rate_id, typical) {
+            (Some(id), _) => Price::Rate(id.clone()),
+            (None, Some((ex, _))) if per_div > 0.0 && ex >= per_div => Price::Fixed {
+                amount: ex / per_div,
+                currency: "divine".into(),
+            },
+            (None, Some((ex, _))) => Price::Fixed {
+                amount: ex,
+                currency: "exalted".into(),
+            },
+            _ => return,
+        };
+        let title = match &c.item.name {
+            Some(n) => n.clone(),
+            None => c.item.base.clone(),
+        };
+        c.added = true;
+        let new = Kept {
+            title,
+            count: c.item.stack.max(1),
+            price,
+            added: trade::now(),
+        };
+        self.note = Some(format!("Добавлено: {} × {}", new.title, new.count));
+        self.stash.add(new);
+        self.stash_changed();
+    }
+
+    /// Counts the currency tab on a fresh screenshot.
+    pub fn tab_picture(&mut self, p: &Picture) {
+        self.tab = Tab::Stash;
+        self.want_rates();
+        let Some(got) = self.reader.read(p) else {
+            self.note = Some("Не вижу валютной вкладки. Открой её и убери курсор с ячеек.".into());
+            return;
+        };
+        let doubtful = got.iter().filter(|r| !r.sure).count();
+        self.note = Some(match doubtful {
+            _ if got.is_empty() => "Во вкладке не нашлось ни одной стопки".into(),
+            0 => format!("Посчитано стопок: {}", got.len()),
+            n => format!("Посчитано стопок: {}, проверь выделенные: {n}", got.len()),
+        });
+        let counts = got.iter().map(|r| (r.id.to_owned(), r.count)).collect();
+        self.stash.shot = Some(Shot {
+            time: trade::now(),
+            counts,
+        });
+        self.readings = got;
+        self.stash_changed();
+    }
+
+    pub fn doubtful(&self, id: &str) -> bool {
+        self.readings.iter().any(|r| r.id == id && !r.sure)
+    }
+
+    /// The user typed the right number over a misread one.
+    pub fn corrected(&mut self, id: &str, count: u32) {
+        let Some(r) = self.readings.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        if self.reader.learn(r, count) {
+            let _ = store::save("digits.json", &self.reader.learned());
+        }
+        r.sure = true;
+    }
+
+    pub fn stash_changed(&mut self) {
+        self.stash.league.clone_from(&self.cfg.league);
+        self.stash.note(&(self.today)(), &self.rates);
+        let _ = store::save("stash.json", &self.stash);
+    }
+}
+
+fn stash_file(league: &str) -> String {
+    let safe: String = league
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("stash-{safe}.json")
+}
+
+fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + Sync)) {
+    let http = Client::new();
+    let mut site = Trade::default();
+    for job in inbox {
+        let replies = match (&http, job) {
+            (Ok(c), Job::Dictionaries) => {
+                vec![
+                    Reply::Leagues(store::leagues(c)),
+                    Reply::Db(store::load_db(c)),
+                ]
+            }
+            (Ok(c), Job::Search { id, league, body }) => {
+                vec![Reply::Searched(id, site.price_check(c, &league, &body))]
+            }
+            (Ok(c), Job::Lots { league, account }) => {
+                vec![Reply::Lots(site.account(c, &league, &account))]
+            }
+            (Err(e), Job::Search { id, .. }) => vec![Reply::Searched(id, Err(e.clone().into()))],
+            (Err(e), _) => vec![Reply::Db(Err(e.clone()))],
+        };
+        for r in replies {
+            if out.send(r).is_err() {
+                return;
+            }
+        }
+        wake();
+    }
+}

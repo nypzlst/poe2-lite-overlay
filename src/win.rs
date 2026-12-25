@@ -1,0 +1,1171 @@
+//! Windows host: a layered topmost window, hotkeys, clipboard, screen, tray.
+//!
+//! Everything is event driven. Nothing here polls: the program sleeps in
+//! `GetMessage` until a key, a mouse move over the panel or a reply arrives.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+
+use egui::{
+    Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2,
+    vec2,
+};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::{Action, App, Tab};
+use crate::config::{ALT, CTRL, Hotkey, SHIFT, Slot};
+use crate::item;
+use crate::raster::{Canvas, Painter};
+use crate::{store, ui, vision};
+
+/// The game's window title is the same in every language.
+const GAME: &str = "Path of Exile 2";
+const NAME: &str = "PoE2 Lite Overlay";
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+const WM_WAKE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_FOREGROUND: u32 = WM_APP + 3;
+/// Lives in the `Controls` module, not worth a whole feature.
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const TIMER_PAINT: usize = 1;
+const TIMER_COPY: usize = 2;
+const HOTKEY_ESC: i32 = 100;
+/// Clipboard text of an item never comes near this.
+const MAX_CLIP: usize = 64 * 1024;
+
+/// Side panels of the game are this wide relative to the window height.
+const SIDE: f32 = 0.617;
+
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Surface {
+    fn new(w: i32, h: i32) -> Self {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = header(w, h);
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            SelectObject(dc, bitmap);
+            Self {
+                dc,
+                bitmap,
+                bits: bits.cast(),
+                w,
+                h,
+            }
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        if self.bits.is_null() {
+            return &mut [];
+        }
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+
+fn header(w: i32, h: i32) -> BITMAPINFOHEADER {
+    let mut b: BITMAPINFOHEADER = unsafe { zeroed() };
+    b.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    b.biWidth = w;
+    b.biHeight = -h; // top-down
+    b.biPlanes = 1;
+    b.biBitCount = 32;
+    b
+}
+
+struct Host {
+    hwnd: HWND,
+    game: HWND,
+    app: App,
+    ctx: egui::Context,
+    painter: Painter,
+    surface: Surface,
+    events: Vec<Event>,
+    pointer: Pos2,
+    started: Instant,
+    visible: bool,
+    hotkeys: bool,
+    /// Copy requested from the game; `true` = add the item to the stash.
+    copying: Option<bool>,
+    origin: (i32, i32),
+    scale: f32,
+    cursor: egui::CursorIcon,
+    tracking: bool,
+    /// A paint is due within one frame; more mouse moves can just wait for it.
+    soon: bool,
+    /// What the surface shows now, to skip frames that change nothing.
+    drawn: Vec<egui::epaint::ClippedShape>,
+}
+
+/// Work that re-enters the window procedure and so must run unborrowed.
+enum After {
+    Drag,
+    Focus(HWND),
+    Destroy,
+    Menu,
+}
+
+pub fn run() {
+    unsafe {
+        CreateMutexW(null(), 1, wide("poe2-lite-overlay").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(wide(NAME).as_ptr(), null());
+            if !other.is_null() {
+                PostMessageW(other, WM_TRAY, 0, WM_LBUTTONUP as isize);
+            }
+            return;
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(null());
+        let class = wide(NAME);
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = instance;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let target = hwnd as usize;
+        let mut app = App::new(today, move || {
+            PostMessageW(target as HWND, WM_WAKE, 0, 0);
+        });
+        app.autostart = autostart();
+        let ctx = egui::Context::default();
+        ui::style(&ctx);
+        let host = Host {
+            hwnd,
+            game: null_mut(),
+            app,
+            ctx,
+            painter: Painter::default(),
+            surface: Surface::new(1, 1),
+            events: vec![],
+            pointer: Pos2::ZERO,
+            started: Instant::now(),
+            visible: false,
+            hotkeys: false,
+            copying: None,
+            origin: (0, 0),
+            scale: 1.0,
+            cursor: egui::CursorIcon::Default,
+            tracking: false,
+            soon: false,
+            drawn: vec![],
+        };
+        HOST.with(|h| *h.borrow_mut() = Some(host));
+        tray(hwnd, NIM_ADD);
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        PostMessageW(hwnd, WM_FOREGROUND, 0, 0);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        tray(hwnd, NIM_DELETE);
+        // Drop the worker channels before the process goes away.
+        HOST.with(|h| h.borrow_mut().take());
+    }
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    unsafe {
+        let own = FindWindowW(wide(NAME).as_ptr(), null());
+        if !own.is_null() {
+            PostMessageW(own, WM_FOREGROUND, 0, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let mut after = vec![];
+    let handled = HOST.with(|h| match h.try_borrow_mut() {
+        Ok(mut h) => h.as_mut().and_then(|h| h.message(msg, w, l, &mut after)),
+        Err(_) => None,
+    });
+    unsafe {
+        for a in after {
+            match a {
+                After::Drag => {
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                    PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                }
+                After::Focus(to) => {
+                    SetForegroundWindow(to);
+                }
+                After::Destroy => {
+                    DestroyWindow(hwnd);
+                }
+                After::Menu => menu(hwnd),
+            }
+        }
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, w, l))
+    }
+}
+
+unsafe fn menu(hwnd: HWND) {
+    unsafe {
+        let m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, 1, wide("Открыть").as_ptr());
+        AppendMenuW(m, MF_STRING, 2, wide("Выход").as_ptr());
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        SetForegroundWindow(hwnd);
+        let pick = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(m);
+        match pick {
+            1 => {
+                PostMessageW(hwnd, WM_TRAY, 0, WM_LBUTTONUP as isize);
+            }
+            2 => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn point(l: LPARAM) -> (f32, f32) {
+    (f32::from(l as i16), f32::from((l >> 16) as i16))
+}
+
+fn down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+fn modifiers() -> Modifiers {
+    let ctrl = down(VK_CONTROL);
+    Modifiers {
+        alt: down(VK_MENU),
+        ctrl,
+        shift: down(VK_SHIFT),
+        mac_cmd: false,
+        command: ctrl,
+    }
+}
+
+impl Host {
+    fn message(
+        &mut self,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        after: &mut Vec<After>,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_WAKE => {
+                if self.app.poll() {
+                    self.after_app(after);
+                    self.repaint(after);
+                }
+            }
+            WM_FOREGROUND => self.foreground(after),
+            WM_HOTKEY => self.hotkey(w as i32, after),
+            WM_CLIPBOARDUPDATE => self.copied(after),
+            WM_TIMER if w == TIMER_COPY => {
+                self.stop_copying();
+                self.app.note = Some("Наведи курсор на предмет и нажми ещё раз".into());
+                self.app.check = None;
+                self.app.tab = Tab::Price;
+                self.show(after);
+            }
+            WM_TIMER if w == TIMER_PAINT => {
+                unsafe { KillTimer(self.hwnd, TIMER_PAINT) };
+                self.repaint(after);
+            }
+            WM_TRAY => match l as u32 {
+                WM_LBUTTONUP => self.toggle(true, after),
+                WM_RBUTTONUP => after.push(After::Menu),
+                _ => {}
+            },
+            WM_MOUSEACTIVATE => return Some(MA_NOACTIVATE as isize),
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    self.tracking = true;
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe { TrackMouseEvent(&mut t) };
+                }
+                let p = self.to_ui(point(l));
+                if p != self.pointer {
+                    self.pointer = p;
+                    if let Some(Event::PointerMoved(last)) = self.events.last_mut() {
+                        *last = p;
+                    } else {
+                        self.events.push(Event::PointerMoved(p));
+                    }
+                    self.repaint_soon();
+                }
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.events.push(Event::PointerGone);
+                self.repaint(after);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
+                let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN);
+                let left = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP);
+                unsafe {
+                    if pressed {
+                        SetCapture(self.hwnd)
+                    } else {
+                        ReleaseCapture();
+                        null_mut()
+                    };
+                }
+                self.pointer = self.to_ui(point(l));
+                self.events.push(Event::PointerMoved(self.pointer));
+                self.events.push(Event::PointerButton {
+                    pos: self.pointer,
+                    button: if left {
+                        PointerButton::Primary
+                    } else {
+                        PointerButton::Secondary
+                    },
+                    pressed,
+                    modifiers: modifiers(),
+                });
+                self.repaint(after);
+            }
+            WM_MOUSEWHEEL => {
+                let lines = f32::from((w >> 16) as i16) / 120.0;
+                self.events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0.0, lines),
+                    modifiers: modifiers(),
+                });
+                self.repaint(after);
+            }
+            WM_SETCURSOR => {
+                let id = match self.cursor {
+                    egui::CursorIcon::PointingHand => IDC_HAND,
+                    egui::CursorIcon::Text => IDC_IBEAM,
+                    egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => {
+                        IDC_SIZEWE
+                    }
+                    _ => IDC_ARROW,
+                };
+                unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
+                return Some(1);
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(w as u32).filter(|c| !c.is_control()) {
+                    self.events.push(Event::Text(c.to_string()));
+                    self.repaint(after);
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if !self.key(w as VIRTUAL_KEY, pressed, after) {
+                    return None;
+                }
+            }
+            WM_ENDSESSION => self.app.stash_changed(),
+            _ => return None,
+        }
+        Some(0)
+    }
+
+    fn to_ui(&self, (x, y): (f32, f32)) -> Pos2 {
+        pos2(x / self.scale, y / self.scale)
+    }
+
+    // ------------------------------------------------------------ keyboard
+
+    fn key(&mut self, vk: VIRTUAL_KEY, pressed: bool, after: &mut Vec<After>) -> bool {
+        if let (Some(slot), true) = (self.app.rebinding, pressed) {
+            return self.rebind(slot, vk, after);
+        }
+        let m = modifiers();
+        if vk == VK_ESCAPE && pressed && !self.ctx.wants_keyboard_input() {
+            self.hide(after);
+            return true;
+        }
+        if pressed && m.ctrl && !m.alt {
+            // Layout-independent editing shortcuts.
+            match vk {
+                0x43 => self.events.push(Event::Copy),
+                0x58 => self.events.push(Event::Cut),
+                0x56 => self
+                    .events
+                    .extend(clipboard_text(self.hwnd).map(Event::Paste)),
+                _ => {}
+            }
+        }
+        let key = match vk {
+            VK_LEFT => Key::ArrowLeft,
+            VK_RIGHT => Key::ArrowRight,
+            VK_UP => Key::ArrowUp,
+            VK_DOWN => Key::ArrowDown,
+            VK_HOME => Key::Home,
+            VK_END => Key::End,
+            VK_BACK => Key::Backspace,
+            VK_DELETE => Key::Delete,
+            VK_RETURN => Key::Enter,
+            VK_TAB => Key::Tab,
+            VK_ESCAPE => Key::Escape,
+            0x41 => Key::A,
+            0x5a => Key::Z,
+            _ => return false,
+        };
+        self.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: m,
+        });
+        self.repaint(after);
+        true
+    }
+
+    fn rebind(&mut self, slot: Slot, vk: VIRTUAL_KEY, after: &mut Vec<After>) -> bool {
+        if matches!(vk, VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN) {
+            return true;
+        }
+        let m = modifiers();
+        let mods = [(m.ctrl, CTRL), (m.alt, ALT), (m.shift, SHIFT)];
+        let mods = mods.iter().filter(|(on, _)| *on).map(|(_, b)| b).sum();
+        let new = Hotkey { mods, key: vk };
+        let taken = Slot::ALL
+            .into_iter()
+            .any(|s| s != slot && self.app.cfg.key(s) == new);
+        if vk == VK_ESCAPE {
+            self.app.rebinding = None;
+        } else if taken {
+            self.app.note = Some(format!("{} уже занята другим действием", new.label()));
+        } else if new.is_safe() {
+            self.app.cfg.set_key(slot, new);
+            self.app.rebinding = None;
+            self.app.note = None;
+            self.app.actions.push(Action::Apply);
+            self.after_app(after);
+        } else {
+            self.app.note = Some("Добавь Ctrl или Alt, иначе клавиша пропадёт в игре".into());
+        }
+        self.repaint(after);
+        true
+    }
+
+    fn set_hotkeys(&mut self, on: bool) {
+        unsafe {
+            for id in 0..Slot::ALL.len() as i32 {
+                UnregisterHotKey(self.hwnd, id);
+            }
+            self.hotkeys = on;
+            if !on {
+                return;
+            }
+            let mut busy = vec![];
+            for (id, s) in Slot::ALL.into_iter().enumerate() {
+                let k = self.app.cfg.key(s);
+                let mods = [(CTRL, MOD_CONTROL), (ALT, MOD_ALT), (SHIFT, MOD_SHIFT)]
+                    .iter()
+                    .filter(|(b, _)| k.mods & b != 0)
+                    .fold(MOD_NOREPEAT, |a, (_, m)| a | m);
+                if RegisterHotKey(self.hwnd, id as i32, mods, u32::from(k.key)) == 0 {
+                    busy.push(k.label());
+                }
+            }
+            if !busy.is_empty() {
+                self.app.note = Some(format!("Занято другой программой: {}", busy.join(", ")));
+            }
+        }
+    }
+
+    fn hotkey(&mut self, id: i32, after: &mut Vec<After>) {
+        if id == HOTKEY_ESC {
+            return self.hide(after);
+        }
+        match Slot::ALL.get(id as usize) {
+            Some(Slot::Price)
+                if self.visible && self.app.tab == Tab::Price && !self.over_item() =>
+            {
+                self.hide(after);
+            }
+            Some(Slot::Price) => self.copy_item(false),
+            Some(Slot::Add) => self.copy_item(true),
+            Some(Slot::Panel) => self.toggle(false, after),
+            Some(Slot::Snapshot) => self.snapshot(after),
+            None => {}
+        }
+    }
+
+    /// A second press with the mouse over the panel means "close it".
+    fn over_item(&self) -> bool {
+        unsafe {
+            let mut p: POINT = zeroed();
+            GetCursorPos(&mut p);
+            WindowFromPoint(p) != self.hwnd
+        }
+    }
+
+    // ------------------------------------------------------------ game
+
+    /// Hotkeys exist only while the game is in front, so they never get in
+    /// the way of other programs.
+    fn foreground(&mut self, after: &mut Vec<After>) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                // Focus is on its way to another window; its own event follows.
+                return;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetWindowTextW(fg, buf.as_mut_ptr(), buf.len() as i32) as usize;
+            if String::from_utf16_lossy(&buf[..n]) == GAME {
+                self.game = fg;
+                if !self.hotkeys {
+                    self.set_hotkeys(true);
+                }
+            } else if fg != self.hwnd {
+                if self.hotkeys {
+                    self.set_hotkeys(false);
+                }
+                if self.visible {
+                    self.hide_without_focus();
+                }
+            }
+        }
+        let _ = after;
+    }
+
+    fn game_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut r: RECT = zeroed();
+            let mut p: POINT = zeroed();
+            let ok = !self.game.is_null()
+                && IsWindow(self.game) != 0
+                && IsIconic(self.game) == 0
+                && GetClientRect(self.game, &mut r) != 0
+                && ClientToScreen(self.game, &mut p) != 0;
+            (ok && r.right > 0 && r.bottom > 0).then_some((p.x, p.y, r.right, r.bottom))
+        }
+    }
+
+    /// Asks the game to copy the item under the cursor: one key press by the
+    /// player, one Ctrl+Alt+C sent, one clipboard read.
+    fn copy_item(&mut self, add: bool) {
+        unsafe {
+            if self.copying.is_some() || GetForegroundWindow() != self.game || self.game.is_null() {
+                return;
+            }
+            self.copying = Some(add);
+            AddClipboardFormatListener(self.hwnd);
+            SetTimer(self.hwnd, TIMER_COPY, 700, None);
+
+            let held = |vk: VIRTUAL_KEY| GetAsyncKeyState(i32::from(vk)) < 0;
+            let mut keys = vec![];
+            if held(VK_SHIFT) {
+                keys.push((VK_SHIFT, false));
+            }
+            let extra: Vec<_> = [VK_CONTROL, VK_MENU]
+                .into_iter()
+                .filter(|k| !held(*k))
+                .collect();
+            keys.extend(extra.iter().map(|k| (*k, true)));
+            keys.extend([(0x43, true), (0x43, false)]);
+            keys.extend(extra.iter().rev().map(|k| (*k, false)));
+            let input: Vec<INPUT> = keys
+                .into_iter()
+                .map(|(vk, press)| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16,
+                            dwFlags: if press { 0 } else { KEYEVENTF_KEYUP },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                })
+                .collect();
+            SendInput(
+                input.len() as u32,
+                input.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    fn stop_copying(&mut self) {
+        unsafe {
+            KillTimer(self.hwnd, TIMER_COPY);
+            RemoveClipboardFormatListener(self.hwnd);
+        }
+        self.copying = None;
+    }
+
+    fn copied(&mut self, after: &mut Vec<After>) {
+        let Some(add) = self.copying else { return };
+        self.stop_copying();
+        match clipboard_text(self.hwnd).filter(|t| item::looks_like_item(t)) {
+            Some(t) => self.app.item_text(&t, add),
+            None => {
+                self.app.check = None;
+                self.app.tab = Tab::Price;
+                self.app.note = Some("В буфере не предмет. Русский язык в игре включён?".into());
+            }
+        }
+        self.after_app(after);
+        self.show(after);
+    }
+
+    /// One screenshot of the stash side of the game per key press.
+    fn snapshot(&mut self, after: &mut Vec<After>) {
+        let Some((x, y, _, h)) = self.game_rect() else {
+            return;
+        };
+        if self.visible {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            // The desktop needs a couple of frames to really drop it.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let w = (h as f32 * SIDE) as i32;
+        let shot = grab(x, y, w, h);
+        self.app.tab_picture(&vision::Picture {
+            width: w as usize,
+            height: h as usize,
+            pixels: shot,
+        });
+        self.after_app(after);
+        self.show(after);
+    }
+
+    // ------------------------------------------------------------ window
+
+    fn toggle(&mut self, from_tray: bool, after: &mut Vec<After>) {
+        if self.visible {
+            return self.hide(after);
+        }
+        if self.app.tab == Tab::Price && self.app.check.is_none() {
+            self.app.tab = Tab::Stash;
+        }
+        self.app.note = None;
+        self.app.want_rates();
+        self.show(after);
+        if from_tray {
+            self.activate(after);
+        }
+    }
+
+    fn show(&mut self, after: &mut Vec<After>) {
+        let (area, right_side) = match self.game_rect() {
+            Some(r) => {
+                let mut p: POINT = unsafe { zeroed() };
+                unsafe { GetCursorPos(&mut p) };
+                (r, p.x > r.0 + r.2 / 2)
+            }
+            None => unsafe {
+                let mut r: RECT = zeroed();
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut r).cast(), 0);
+                ((r.left, r.top, r.right - r.left, r.bottom - r.top), true)
+            },
+        };
+        let (x, y, w, h) = area;
+        let scale = (h as f32 / 1080.0).clamp(0.75, 3.0) * self.app.cfg.scale;
+        let (pw, ph) = ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32);
+        if self.surface.w != pw || self.surface.h != ph {
+            self.surface = Surface::new(pw, ph);
+            self.drawn.clear();
+        }
+        self.scale = scale;
+        if !self.visible {
+            // Beside the inventory or the stash, never on top of the item.
+            let side = (h as f32 * SIDE) as i32;
+            let gap = (8.0 * scale) as i32;
+            let px = if right_side {
+                x + w - side - gap - pw
+            } else {
+                x + side + gap
+            };
+            self.origin = (
+                px.clamp(x, x + (w - pw).max(0)),
+                y + (h as f32 * 0.03) as i32,
+            );
+        }
+        self.visible = true;
+        unsafe {
+            RegisterHotKey(self.hwnd, HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE));
+        }
+        self.repaint(after);
+        // The window may have to appear in a new place with the same content.
+        self.present();
+        unsafe {
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn hide_without_focus(&mut self) {
+        self.visible = false;
+        self.app.rebinding = None;
+        self.tracking = false;
+        self.soon = false;
+        self.events.clear();
+        unsafe {
+            UnregisterHotKey(self.hwnd, HOTKEY_ESC);
+            KillTimer(self.hwnd, TIMER_PAINT);
+            ShowWindow(self.hwnd, SW_HIDE);
+            set_activatable(self.hwnd, false);
+        }
+    }
+
+    fn hide(&mut self, after: &mut Vec<After>) {
+        let had_focus = unsafe { GetForegroundWindow() } == self.hwnd;
+        self.hide_without_focus();
+        if had_focus && self.game_rect().is_some() {
+            after.push(After::Focus(self.game));
+        }
+    }
+
+    /// Typing needs real keyboard focus; clicking around does not.
+    fn activate(&mut self, after: &mut Vec<After>) {
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            unsafe { set_activatable(self.hwnd, true) };
+            after.push(After::Focus(self.hwnd));
+        }
+    }
+
+    /// A gaming mouse reports up to 1000 moves a second; 60 paints are enough.
+    fn repaint_soon(&mut self) {
+        if self.visible && !self.soon {
+            self.soon = true;
+            unsafe { SetTimer(self.hwnd, TIMER_PAINT, 15, None) };
+        }
+    }
+
+    fn repaint(&mut self, after: &mut Vec<After>) {
+        if !self.visible {
+            return;
+        }
+        self.soon = false;
+        // A click changes state that the same frame has already drawn.
+        let (mut again, mut dirty) = (true, false);
+        for _ in 0..3 {
+            let changed;
+            (again, changed) = self.frame();
+            dirty |= changed;
+            self.after_app(after);
+            if !again || !self.visible {
+                break;
+            }
+        }
+        if self.visible {
+            if dirty {
+                self.present();
+            }
+            if again {
+                // Smooth scrolling goes on over several frames.
+                self.repaint_soon();
+            }
+            if self.ctx.wants_keyboard_input() || self.app.rebinding.is_some() {
+                self.activate(after);
+            }
+        }
+    }
+
+    /// Runs egui once. Returns whether it wants another pass right away and
+    /// whether the picture has changed.
+    fn frame(&mut self) -> (bool, bool) {
+        let size = vec2(self.surface.w as f32, self.surface.h as f32) / self.scale;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(self.started.elapsed().as_secs_f64()),
+            modifiers: modifiers(),
+            events: std::mem::take(&mut self.events),
+            focused: true,
+            ..RawInput::default()
+        };
+        if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
+            v.native_pixels_per_point = Some(self.scale);
+        }
+        let app = &mut self.app;
+        let out = self.ctx.run(input, |ctx| ui::show(ctx, app, size.y));
+        self.painter.set_textures(&out.textures_delta);
+        let (w, h) = (self.surface.w as usize, self.surface.h as usize);
+        let changed = !out.textures_delta.is_empty() || out.shapes != self.drawn;
+        if changed && !self.surface.bits.is_null() {
+            self.drawn.clone_from(&out.shapes);
+            let shapes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut c = Canvas {
+                width: w,
+                height: h,
+                pixels: self.surface.pixels(),
+            };
+            self.painter.paint(&mut c, out.pixels_per_point, &shapes);
+        }
+        self.painter.free_textures(&out.textures_delta);
+        self.cursor = out.platform_output.cursor_icon;
+        for c in out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(t) = c {
+                set_clipboard(self.hwnd, &t);
+            }
+        }
+        let delay = out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay);
+        let again = match delay {
+            Some(d) if d.is_zero() => true,
+            Some(d) if d.as_secs() < 3600 => {
+                unsafe { SetTimer(self.hwnd, TIMER_PAINT, d.as_millis().max(15) as u32, None) };
+                false
+            }
+            _ => false,
+        };
+        (again, changed)
+    }
+
+    fn present(&self) {
+        let size = SIZE {
+            cx: self.surface.w,
+            cy: self.surface.h,
+        };
+        let src = POINT { x: 0, y: 0 };
+        let dst = POINT {
+            x: self.origin.0,
+            y: self.origin.1,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                null_mut(),
+                &dst,
+                &size,
+                self.surface.dc,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    fn after_app(&mut self, after: &mut Vec<After>) {
+        for a in std::mem::take(&mut self.app.actions) {
+            match a {
+                Action::Close => self.hide(after),
+                Action::Drag => after.push(After::Drag),
+                Action::Open(what) => {
+                    open(&what);
+                }
+                Action::Apply => {
+                    if let Err(e) = store::save("config.json", &self.app.cfg) {
+                        self.app.note = Some(format!("Настройки не сохранились: {e}"));
+                    }
+                    if self.hotkeys {
+                        self.set_hotkeys(true);
+                    }
+                }
+                Action::Autostart(on) => {
+                    set_autostart(on);
+                    self.app.autostart = autostart();
+                }
+                Action::Quit => after.push(After::Destroy),
+            }
+        }
+        // The user may have dragged the window since the last frame.
+        let mut r: RECT = unsafe { zeroed() };
+        if self.visible
+            && unsafe { IsWindowVisible(self.hwnd) != 0 && GetWindowRect(self.hwnd, &mut r) != 0 }
+        {
+            self.origin = (r.left, r.top);
+        }
+    }
+}
+
+unsafe fn set_activatable(hwnd: HWND, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE as isize;
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            if on { style & !flag } else { style | flag },
+        );
+    }
+}
+
+/// Copies a screen rectangle as `0xAARRGGBB` rows.
+fn grab(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
+    let mut s = Surface::new(w, h);
+    unsafe {
+        let screen = GetDC(null_mut());
+        BitBlt(s.dc, 0, 0, w, h, screen, x, y, SRCCOPY);
+        ReleaseDC(null_mut(), screen);
+        GdiFlush();
+    }
+    s.pixels().to_vec()
+}
+
+fn open_clipboard(hwnd: HWND) -> bool {
+    // The game may still hold it for a moment after announcing the change.
+    (0..10).any(|_| {
+        let ok = unsafe { OpenClipboard(hwnd) } != 0;
+        if !ok {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ok
+    })
+}
+
+const CF_UNICODETEXT: u32 = 13;
+
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    if !open_clipboard(hwnd) {
+        return None;
+    }
+    unsafe {
+        let mut text = None;
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p: *const u16 = GlobalLock(h).cast();
+            if !p.is_null() {
+                let max = (GlobalSize(h) / 2).min(MAX_CLIP);
+                let s = std::slice::from_raw_parts(p, max);
+                let end = s.iter().position(|c| *c == 0).unwrap_or(max);
+                text = Some(String::from_utf16_lossy(&s[..end]));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        text
+    }
+}
+
+fn set_clipboard(hwnd: HWND, text: &str) {
+    let data = wide(text);
+    if !open_clipboard(hwnd) {
+        return;
+    }
+    unsafe {
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        let p: *mut u16 = GlobalLock(h).cast();
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        }
+        CloseClipboard();
+    }
+}
+
+fn open(what: &str) {
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(what).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn today() -> String {
+    let t = unsafe {
+        let mut t = zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+fn run_command() -> String {
+    std::env::current_exe()
+        .map(|p| format!("\"{}\"", p.display()))
+        .unwrap_or_default()
+}
+
+fn autostart() -> bool {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut size = size_of_val(&buf) as u32;
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(NAME).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        );
+        // Another copy of the program does not count as "this one starts".
+        r == ERROR_SUCCESS
+            && String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)])
+                == run_command()
+    }
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        if on {
+            let v = wide(&run_command());
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                wide(RUN_KEY).as_ptr(),
+                wide(NAME).as_ptr(),
+                REG_SZ,
+                v.as_ptr().cast(),
+                (v.len() * 2) as u32,
+            );
+        } else {
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                wide(RUN_KEY).as_ptr(),
+                wide(NAME).as_ptr(),
+            );
+        }
+    }
+}
+
+/// A small gold orb, drawn here so no icon file has to be shipped.
+fn icon() -> HICON {
+    const N: i32 = 32;
+    let mut color = Surface::new(N, N);
+    for (i, p) in color.pixels().iter_mut().enumerate() {
+        let (x, y) = ((i as i32 % N) as f32 - 15.5, (i as i32 / N) as f32 - 15.5);
+        let d = x.hypot(y);
+        let a = (15.5 - d).clamp(0.0, 1.0);
+        let ring = 1.0 - ((d - 12.5).abs() / 2.5).min(1.0);
+        let shine = (1.0 - (x + 4.0).hypot(y + 5.0) / 11.0).max(0.0);
+        let level = (0.25 + 0.6 * ring + 0.7 * shine).min(1.0);
+        let c = |v: f32| (v * level * a) as u32;
+        *p = ((a * 255.0) as u32) << 24 | c(236.0) << 16 | c(192.0) << 8 | c(112.0);
+    }
+    unsafe {
+        let zero = [0u8; (N * N / 8) as usize];
+        let mask = CreateBitmap(N, N, 1, 1, zero.as_ptr().cast());
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color.bitmap,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask);
+        icon
+    }
+}
+
+fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
+    unsafe {
+        let mut d: NOTIFYICONDATAW = zeroed();
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        if what == NIM_ADD {
+            d.hIcon = icon();
+            for (to, from) in d.szTip.iter_mut().zip(NAME.encode_utf16()) {
+                *to = from;
+            }
+        }
+        Shell_NotifyIconW(what, &d);
+    }
+}

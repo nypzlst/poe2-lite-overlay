@@ -1,0 +1,1055 @@
+//! The panel. Pure egui: draws `App` and records what the user asked for.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use egui::{
+    Align, Color32, CornerRadius, DragValue, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, vec2,
+};
+
+use crate::app::{Action, App, Look, Tab};
+use crate::config::Slot;
+use crate::item::{Item, Rarity};
+use crate::ninja::Rates;
+use crate::query::{Filter, Tag};
+use crate::stash::Price;
+use crate::statdb::{Db, Kind};
+use crate::trade::{self, now};
+
+/// Panel width in points; the height follows the content up to a limit.
+pub const WIDTH: f32 = 440.0;
+
+const BG: Color32 = Color32::from_rgb(17, 16, 14);
+const PANEL: Color32 = Color32::from_rgb(28, 26, 23);
+const LINE: Color32 = Color32::from_rgb(58, 51, 40);
+const TEXT: Color32 = Color32::from_rgb(222, 214, 200);
+const DIM: Color32 = Color32::from_rgb(150, 140, 124);
+const GOLD: Color32 = Color32::from_rgb(214, 176, 104);
+const GOOD: Color32 = Color32::from_rgb(132, 190, 110);
+const BAD: Color32 = Color32::from_rgb(222, 120, 96);
+
+/// Uses the fonts Windows already has instead of bundling them.
+pub fn style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+    let mut add = |name: &str, family: FontFamily, files: &[&str]| {
+        for f in files {
+            if let Ok(b) = std::fs::read(format!("{dir}{f}")) {
+                fonts
+                    .font_data
+                    .insert(name.into(), Arc::new(FontData::from_owned(b)));
+                fonts.families.entry(family).or_default().push(name.into());
+                return;
+            }
+        }
+    };
+    add(
+        "text",
+        FontFamily::Proportional,
+        &["segoeui.ttf", "tahoma.ttf", "arial.ttf"],
+    );
+    add(
+        "bold",
+        bold(),
+        &["seguisb.ttf", "tahomabd.ttf", "arialbd.ttf"],
+    );
+    let text = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    fonts.families.insert(FontFamily::Monospace, text.clone());
+    fonts.families.entry(bold()).or_insert(text);
+    ctx.set_fonts(fonts);
+
+    ctx.all_styles_mut(|s| {
+        s.animation_time = 0.0;
+        s.text_styles = [
+            (TextStyle::Body, 14.0),
+            (TextStyle::Button, 14.0),
+            (TextStyle::Small, 12.0),
+            (TextStyle::Monospace, 14.0),
+            (TextStyle::Heading, 18.0),
+        ]
+        .map(|(k, v)| (k, FontId::proportional(v)))
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(10.0, 4.0);
+        s.spacing.interact_size = vec2(24.0, 24.0);
+        s.spacing.scroll = egui::style::ScrollStyle::solid();
+        s.spacing.scroll.bar_width = 6.0;
+        let v = &mut s.visuals;
+        *v = egui::Visuals::dark();
+        v.override_text_color = Some(TEXT);
+        v.panel_fill = BG;
+        v.window_fill = BG;
+        v.extreme_bg_color = Color32::from_rgb(10, 9, 8);
+        v.selection.bg_fill = Color32::from_rgb(92, 72, 36);
+        v.selection.stroke = Stroke::new(1.0_f32, TEXT);
+        v.hyperlink_color = GOLD;
+        v.text_cursor.blink = false;
+        for (w, fill, line) in [
+            (&mut v.widgets.inactive, Color32::from_rgb(44, 40, 34), LINE),
+            (&mut v.widgets.hovered, Color32::from_rgb(62, 55, 44), GOLD),
+            (&mut v.widgets.active, Color32::from_rgb(78, 66, 44), GOLD),
+            (&mut v.widgets.open, Color32::from_rgb(52, 46, 38), GOLD),
+        ] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1.0_f32, line);
+            w.corner_radius = CornerRadius::same(4);
+            w.expansion = 0.0;
+        }
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    });
+}
+
+fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+fn strong(t: impl Into<String>, size: f32) -> RichText {
+    RichText::new(t).font(FontId::new(size, bold()))
+}
+
+fn small(t: impl Into<String>) -> RichText {
+    RichText::new(t).size(12.0).color(DIM)
+}
+
+/// `12.5` -> `12,5`; thousands are grouped.
+pub fn num(v: f64) -> String {
+    // An empty sum is -0.0, and tiny losses would round to it.
+    let v = if v.abs() < 0.000_05 { 0.0 } else { v };
+    let digits =
+        if v.abs() >= 100.0 || v == 0.0 || (v.abs() >= 1.0 && (v - v.round()).abs() < 0.005) {
+            0
+        } else if v.abs() >= 10.0 {
+            1
+        } else if v.abs() >= 0.1 {
+            2
+        } else {
+            4
+        };
+    let s = format!("{v:.digits$}");
+    let (whole, frac) = s.split_once('.').unwrap_or((&s, ""));
+    let (sign, whole) = whole.strip_prefix('-').map_or(("", whole), |w| ("-", w));
+    let mut out = String::from(sign);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    let frac = frac.trim_end_matches('0');
+    if !frac.is_empty() {
+        out.push(',');
+        out += frac;
+    }
+    out
+}
+
+/// Price in the unit people would actually use for it.
+pub fn money(ex: f64, rates: &Rates) -> String {
+    let d = rates.exalted_per_divine;
+    if d > 0.0 && ex.abs() >= d {
+        format!("{} бож.", num(ex / d))
+    } else {
+        format!("{} возв.", num(ex))
+    }
+}
+
+fn currency<'a>(id: &'a str, db: Option<&'a Db>) -> &'a str {
+    match id {
+        "exalted" => "возв.",
+        "divine" => "бож.",
+        "chaos" => "хаос",
+        _ => db.and_then(|d| d.currency_name(id)).unwrap_or(id),
+    }
+}
+
+fn ago(t: u64) -> String {
+    match now().saturating_sub(t) {
+        _ if t == 0 => "—".into(),
+        s if s < 60 => "только что".into(),
+        s if s < 3600 => format!("{} мин", s / 60),
+        s if s < 86_400 => format!("{} ч", s / 3600),
+        s => format!("{} дн", s / 86_400),
+    }
+}
+
+fn rarity_color(r: Rarity) -> Color32 {
+    match r {
+        Rarity::Normal | Rarity::Other => Color32::from_rgb(214, 210, 204),
+        Rarity::Magic => Color32::from_rgb(140, 150, 255),
+        Rarity::Rare => Color32::from_rgb(246, 226, 120),
+        Rarity::Unique => Color32::from_rgb(220, 128, 64),
+        Rarity::Currency => Color32::from_rgb(200, 184, 146),
+        Rarity::Gem => Color32::from_rgb(70, 190, 176),
+    }
+}
+
+/// Draws one frame; `max_height` is the space available on screen.
+pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
+    let outer = Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12));
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            outer.show(ui, |ui| {
+                ui.set_width(WIDTH - 26.0);
+                ui.set_max_height(max_height - 26.0);
+                header(ui, app);
+                ui.add_space(2.0);
+                if let Some(n) = &app.note {
+                    ui.colored_label(GOLD, n);
+                }
+                if let Some(e) = app.db_error.clone() {
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(RichText::new(e).color(BAD)).wrap());
+                        if ui.button("Повторить").clicked() {
+                            app.retry_dictionaries();
+                        }
+                    });
+                }
+                match app.tab {
+                    Tab::Price => price(ui, app),
+                    Tab::Stash => stash(ui, app),
+                    Tab::Rates => rates(ui, app),
+                    Tab::Settings => settings(ui, app),
+                }
+            });
+        });
+}
+
+fn header(ui: &mut Ui, app: &mut App) {
+    ui.horizontal(|ui| {
+        for (t, name) in [
+            (Tab::Price, "Цена"),
+            (Tab::Stash, "Стеш"),
+            (Tab::Rates, "Курсы"),
+            (Tab::Settings, "Настройки"),
+        ] {
+            let on = app.tab == t;
+            let text = strong(name, 15.0).color(if on { GOLD } else { DIM });
+            let r = ui.add(Label::new(text).selectable(false).sense(Sense::click()));
+            if on {
+                ui.painter().hline(
+                    r.rect.x_range(),
+                    r.rect.bottom() + 1.0,
+                    Stroke::new(2.0_f32, GOLD),
+                );
+            }
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                app.tab = t;
+                app.note = None;
+                if matches!(t, Tab::Stash | Tab::Rates) {
+                    app.want_rates();
+                }
+            }
+            ui.add_space(4.0);
+        }
+        ui.with_layout(rtl(), |ui| {
+            if ui
+                .add(egui::Button::new(strong("×", 18.0)).frame(false))
+                .clicked()
+            {
+                app.actions.push(Action::Close);
+            }
+            // The empty rest of the title row moves the window.
+            let (_, r) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
+            if r.drag_started() {
+                app.actions.push(Action::Drag);
+            }
+        });
+    });
+    ui.separator();
+}
+
+// ---------------------------------------------------------------- price
+
+fn price(ui: &mut Ui, app: &mut App) {
+    let Some(mut c) = app.check.take() else {
+        ui.add_space(6.0);
+        ui.label("Наведи курсор на предмет в игре и нажми");
+        ui.label(strong(app.cfg.price.label(), 20.0).color(GOLD));
+        ui.add_space(6.0);
+        return;
+    };
+    item_card(ui, &c.item);
+    let mut search = false;
+    let mut keep = false;
+    if let Some(id) = &c.rate_id {
+        rate_card(ui, app, &c.item, id);
+        keep = add_button(ui, c.added);
+    } else {
+        ui.add_space(2.0);
+        let half = (ui.available_height() * 0.5).max(150.0);
+        ScrollArea::vertical()
+            .id_salt("filters")
+            .max_height(half)
+            .show(ui, |ui| {
+                filters(ui, &mut c.search);
+            });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let busy = matches!(c.look, Look::Busy) || waiting(&c.look).is_some();
+            let b = egui::Button::new(strong("Искать", 14.0)).fill(Color32::from_rgb(92, 72, 36));
+            search = ui.add_enabled(!busy, b).clicked();
+            if let Look::Done(f) = &c.look {
+                if ui.button("Открыть в браузере").clicked() {
+                    app.actions
+                        .push(Action::Open(trade::page_url(&app.cfg.league, &f.id)));
+                }
+                if trade::typical(&f.listings, |x| app.rates.exalted(x)).is_some() {
+                    keep = add_button(ui, c.added);
+                }
+            }
+        });
+        results(ui, app, &c.look);
+    }
+    app.check = Some(c);
+    if search {
+        app.run_search();
+    }
+    if keep {
+        app.keep_checked();
+    }
+}
+
+fn add_button(ui: &mut Ui, added: bool) -> bool {
+    let t = if added {
+        "Уже в стеше"
+    } else {
+        "Добавить к стешу"
+    };
+    ui.add_enabled(!added, egui::Button::new(t)).clicked()
+}
+
+fn item_card(ui: &mut Ui, it: &Item) {
+    let color = rarity_color(it.rarity);
+    let title = it.name.as_deref().unwrap_or(&it.base);
+    ui.add(Label::new(strong(title, 17.0).color(color)).truncate());
+    let mut facts = vec![];
+    if it.name.is_some() {
+        facts.push(it.base.clone());
+    }
+    facts.extend(it.ilvl.map(|l| format!("ур. {l}")));
+    facts.extend(it.waystone_tier.map(|l| format!("путевой камень {l}")));
+    for (on, t) in [
+        (it.corrupted, "осквернён"),
+        (it.mirrored, "отражён"),
+        (it.unidentified, "не опознан"),
+        (it.fractured, "расколот"),
+    ] {
+        if on {
+            facts.push(t.into());
+        }
+    }
+    if it.stack > 1 {
+        facts.push(format!("{} шт.", it.stack));
+    }
+    if !facts.is_empty() {
+        ui.add(Label::new(small(facts.join("  ·  "))).truncate());
+    }
+}
+
+fn rate_card(ui: &mut Ui, app: &App, it: &Item, id: &str) {
+    let Some(ex) = app.rates.exalted(id) else {
+        return;
+    };
+    ui.add_space(4.0);
+    ui.label(strong(money(ex, &app.rates), 24.0).color(GOLD));
+    let other = if ex >= app.rates.exalted_per_divine {
+        format!("{} возв. за штуку", num(ex))
+    } else {
+        format!("{} бож. за штуку", num(ex / app.rates.exalted_per_divine))
+    };
+    ui.label(small(other));
+    if it.stack > 1 {
+        ui.label(format!(
+            "Вся стопка, {} шт.: {}",
+            it.stack,
+            money(ex * f64::from(it.stack), &app.rates)
+        ));
+    }
+    ui.label(small(format!(
+        "Курс poe.ninja, обновлён: {}",
+        ago(app.rates.updated)
+    )));
+    ui.add_space(4.0);
+}
+
+fn filters(ui: &mut Ui, s: &mut crate::query::Search) {
+    if s.category.is_some()
+        && s.waystone_tier.is_none()
+        && s.name.is_none()
+        && let Some(b) = s.base.clone()
+    {
+        ui.checkbox(
+            &mut s.same_base,
+            RichText::new(format!("Только «{b}»")).size(13.0),
+        );
+    }
+    let extra = |f: &Filter| match f.tag {
+        Tag::Property => {
+            !f.on
+                && !matches!(&f.target, crate::query::Target::Property("equipment_filters", id) if *id != "rune_sockets" && *id != "crit" && *id != "aps")
+        }
+        Tag::Mod(k) => k == Kind::Rune,
+        Tag::Total => false,
+    };
+    // Decide once per item so rows do not jump when a box is ticked.
+    let id = ui.id().with("extra");
+    let key: String = s.filters.iter().map(|f| f.label.as_str()).collect();
+    let hidden: Vec<bool> = match ui.data(|d| d.get_temp::<(String, Vec<bool>)>(id)) {
+        Some((k, v)) if k == key => v,
+        _ => {
+            let v: Vec<bool> = s.filters.iter().map(extra).collect();
+            ui.data_mut(|d| d.insert_temp(id, (key, v.clone())));
+            v
+        }
+    };
+    for (f, _) in s.filters.iter_mut().zip(&hidden).filter(|(_, h)| !**h) {
+        filter_row(ui, f);
+    }
+    ui.collapsing(small("Дополнительно"), |ui| {
+        ui.checkbox(
+            &mut s.hide_corrupted,
+            RichText::new("Без осквернённых").size(13.0),
+        );
+        for (f, _) in s.filters.iter_mut().zip(&hidden).filter(|(_, h)| **h) {
+            filter_row(ui, f);
+        }
+    });
+}
+
+/// Best possible roll is 100 %, the worst is 0 %.
+fn roll_percent(f: &Filter) -> Option<u32> {
+    let ((a, b), v) = (f.range?, f.value?);
+    (b > a).then(|| ((v - a) / (b - a) * 100.0).round().clamp(0.0, 100.0) as u32)
+}
+
+/// A number field that speaks the same decimal comma as the rest.
+fn number<N: egui::emath::Numeric>(v: &mut N) -> DragValue<'_> {
+    DragValue::new(v)
+        .custom_formatter(|n, _| num(n))
+        .custom_parser(|s| {
+            let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            s.replace(',', ".").parse().ok()
+        })
+}
+
+/// One line of fixed height with everything centred vertically.
+fn row<R>(ui: &mut Ui, height: f32, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, add)
+        .inner
+}
+
+fn ltr() -> Layout {
+    Layout::left_to_right(Align::Center)
+}
+
+fn rtl() -> Layout {
+    Layout::right_to_left(Align::Center)
+}
+
+/// Fixed-width, right-aligned cell.
+fn cell(ui: &mut Ui, width: f32, text: RichText) {
+    ui.allocate_ui_with_layout(vec2(width, ui.available_height()), rtl(), |ui| {
+        ui.set_min_width(width);
+        ui.label(text);
+    });
+}
+
+fn filter_row(ui: &mut Ui, f: &mut Filter) {
+    row(ui, 24.0, ltr(), |ui| {
+        ui.spacing_mut().button_padding.y = 1.0;
+        ui.checkbox(&mut f.on, "");
+        ui.with_layout(rtl(), |ui| {
+            if let Some(m) = &mut f.min {
+                let speed = (m.abs() / 100.0).max(0.1);
+                let w = number(m).speed(speed).max_decimals(1).prefix("от ");
+                if ui.add_sized(vec2(66.0, 22.0), w).changed() {
+                    f.on = true;
+                }
+            } else {
+                ui.add_space(74.0);
+            }
+            if let Some(t) = f.tier {
+                let c = if t <= 2 { GOLD } else { DIM };
+                let r = ui.label(RichText::new(format!("ур.{t}")).size(12.0).color(c));
+                r.on_hover_text("Уровень свойства: 1 — лучший");
+            }
+            if let Some(p) = roll_percent(f) {
+                let c = if p >= 80 { GOOD } else { DIM };
+                let r = ui.label(RichText::new(format!("{p}%")).size(12.0).color(c));
+                r.on_hover_text("Насколько удачно выпало число внутри своего уровня");
+            }
+            ui.with_layout(ltr(), |ui| {
+                let color = match f.tag {
+                    Tag::Total | Tag::Property => GOLD,
+                    Tag::Mod(Kind::Rune) => Color32::from_rgb(140, 180, 220),
+                    Tag::Mod(Kind::Implicit | Kind::Enchant) => DIM,
+                    Tag::Mod(Kind::Desecrated) => Color32::from_rgb(150, 190, 130),
+                    Tag::Mod(Kind::Fractured) => Color32::from_rgb(200, 176, 120),
+                    _ => TEXT,
+                };
+                let label = match (f.tag, f.value) {
+                    (Tag::Property, Some(v)) => format!("{}: {}", f.label, num(v)),
+                    _ => f.label.clone(),
+                };
+                let color = if f.on {
+                    color
+                } else {
+                    color.gamma_multiply(0.75)
+                };
+                let text = RichText::new(label).size(13.0).color(color);
+                let label = Label::new(text)
+                    .truncate()
+                    .selectable(false)
+                    .sense(Sense::click());
+                let mut r = ui.add(label);
+                if !f.hint.is_empty() {
+                    r = r.on_hover_text(&f.hint);
+                }
+                if r.clicked() {
+                    f.on = !f.on;
+                }
+            });
+        });
+    });
+}
+
+fn waiting(l: &Look) -> Option<u64> {
+    let Look::Wait(until) = l else { return None };
+    let left = until
+        .saturating_duration_since(Instant::now())
+        .as_secs_f32();
+    (left > 0.0).then_some(left.ceil() as u64)
+}
+
+/// Common states of a request; true when there is a result to show.
+fn progress(ui: &mut Ui, l: &Look) -> bool {
+    match l {
+        Look::Idle => {}
+        Look::Busy => {
+            ui.label(small("Ищу на сайте торговли…"));
+        }
+        Look::Failed(e) => {
+            ui.add(Label::new(RichText::new(e).color(BAD)).wrap());
+        }
+        Look::Wait(_) => match waiting(l) {
+            Some(s) => {
+                ui.colored_label(
+                    GOLD,
+                    format!("Сайт ограничил частоту запросов, подожди {s} с"),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            None => {
+                ui.label(small("Можно искать снова"));
+            }
+        },
+        Look::Done(_) => return true,
+    }
+    false
+}
+
+fn results(ui: &mut Ui, app: &App, look: &Look) {
+    if !progress(ui, look) {
+        return;
+    }
+    let Look::Done(f) = look else { return };
+    if f.listings.is_empty() {
+        ui.label("Похожих предметов нет. Сними часть галочек или уменьши числа.");
+        return;
+    }
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match trade::typical(&f.listings, |c| app.rates.exalted(c)) {
+                Some((ex, n)) => {
+                    ui.horizontal(|ui| {
+                        ui.label(strong(format!("≈ {}", money(ex, &app.rates)), 20.0).color(GOLD));
+                        ui.label(small(format!("середина {n} дешёвых лотов")));
+                    });
+                }
+                None if app.rates_busy => {
+                    ui.label(small("Загружаю курсы…"));
+                }
+                None => {
+                    ui.label(small("Нет курсов, чтобы сравнить цены"));
+                }
+            }
+            let total = if f.total >= 10_000 {
+                "больше 10 000".into()
+            } else {
+                num(f.total as f64)
+            };
+            ui.label(small(format!("Найдено: {total}")));
+        });
+    ScrollArea::vertical()
+        .id_salt("listings")
+        .max_height(ui.available_height().max(120.0))
+        .show(ui, |ui| {
+            for l in &f.listings {
+                row(ui, 20.0, rtl(), |ui| {
+                    cell(ui, 62.0, small(ago(l.listed)));
+                    let rate = app
+                        .rates
+                        .exalted(&l.currency)
+                        .filter(|_| l.currency != "exalted");
+                    let same =
+                        rate.map_or(String::new(), |r| format!("{} возв.", num(l.amount * r)));
+                    cell(ui, 90.0, small(same));
+                    ui.with_layout(ltr(), |ui| {
+                        let name = currency(&l.currency, app.db.as_deref());
+                        ui.add(Label::new(format!("{} {name}", num(l.amount))).truncate())
+                            .on_hover_text(&l.title);
+                    });
+                });
+            }
+        });
+}
+
+// ---------------------------------------------------------------- stash
+
+fn stash(ui: &mut Ui, app: &mut App) {
+    let r = &app.rates;
+    let total = app.stash.total(r);
+    ui.label(strong(money(total, r), 28.0).color(GOLD));
+    let mut line = if r.exalted_per_divine > 0.0 && total >= r.exalted_per_divine {
+        format!("{} возв.", num(total))
+    } else {
+        String::new()
+    };
+    if let Some((d, since)) = app.stash.change() {
+        let sign = if d >= 0.0 { "+" } else { "" };
+        line += &format!("   {sign}{} бож. с {}", num(d), short_date(since));
+    }
+    if !line.is_empty() {
+        ui.label(small(line.trim()));
+    }
+    if app.rates_busy {
+        ui.label(small("Обновляю курсы…"));
+    } else if let Some(e) = &app.rates_error {
+        ui.label(RichText::new(format!("Курсы: {e}")).size(12.0).color(BAD));
+    }
+    sparkline(ui, &app.stash.history);
+
+    let mut changed = false;
+    ScrollArea::vertical()
+        .id_salt("stash")
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            changed |= counted_tab(ui, app);
+            ui.add_space(6.0);
+            changed |= kept_items(ui, app);
+            ui.add_space(6.0);
+            lots(ui, app);
+        });
+    if changed {
+        app.stash_changed();
+    }
+}
+
+fn short_date(d: &str) -> String {
+    let mut p = d.split('-').skip(1);
+    match (p.next(), p.next()) {
+        (Some(m), Some(d)) => format!("{d}.{m}"),
+        _ => d.to_owned(),
+    }
+}
+
+fn sparkline(ui: &mut Ui, days: &[crate::stash::Day]) {
+    if days.len() < 2 {
+        return;
+    }
+    let days = &days[days.len().saturating_sub(30)..];
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let top = days.iter().map(|d| d.divine).fold(0.0, f64::max).max(1e-9);
+    let at = |i: usize| {
+        let x = rect.left() + 3.0 + (rect.width() - 6.0) * i as f32 / (days.len() - 1) as f32;
+        egui::pos2(
+            x,
+            rect.bottom() - 3.0 - (days[i].divine / top) as f32 * (rect.height() - 6.0),
+        )
+    };
+    let points: Vec<_> = (0..days.len()).map(at).collect();
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, LINE));
+    let last = points[points.len() - 1];
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(2.0_f32, GOLD)));
+    ui.painter().circle_filled(last, 3.0, GOLD);
+    if let Some(p) = r.hover_pos() {
+        let step = (rect.width() - 6.0) / (days.len() - 1) as f32;
+        let i = (((p.x - rect.left() - 3.0) / step).round().max(0.0) as usize).min(days.len() - 1);
+        ui.painter().circle_filled(at(i), 4.0, TEXT);
+        r.on_hover_text(format!(
+            "{}: {} бож.",
+            short_date(&days[i].date),
+            num(days[i].divine)
+        ));
+    }
+}
+
+fn section(ui: &mut Ui, title: &str, sum: Option<String>) {
+    ui.horizontal(|ui| {
+        ui.label(strong(title, 15.0));
+        if let Some(s) = sum {
+            ui.with_layout(rtl(), |ui| ui.label(strong(s, 14.0).color(GOLD)));
+        }
+    });
+}
+
+fn counted_tab(ui: &mut Ui, app: &mut App) -> bool {
+    let sum = app
+        .stash
+        .shot
+        .as_ref()
+        .map(|_| money(app.stash.shot_total(&app.rates), &app.rates));
+    section(ui, "Валютная вкладка", sum);
+    let hint = app.cfg.snapshot.label();
+    let Some(mut shot) = app.stash.shot.take() else {
+        ui.label(small(format!(
+            "Открой валютную вкладку в игре и нажми {hint}"
+        )));
+        return false;
+    };
+    ui.label(small(format!(
+        "Посчитана: {}. Обновить: {hint}. Ошибку в числе можно исправить.",
+        ago(shot.time)
+    )));
+    let mut changed = false;
+    let mut fixed = None;
+    let doubtful: Vec<bool> = shot.counts.iter().map(|(id, _)| app.doubtful(id)).collect();
+    let mut order: Vec<usize> = (0..shot.counts.len()).collect();
+    let worth = |c: &(String, u32)| app.rates.exalted(&c.0).unwrap_or(0.0) * f64::from(c.1);
+    order.sort_by(|a, b| worth(&shot.counts[*b]).total_cmp(&worth(&shot.counts[*a])));
+    // Sorting while a number is being typed would move the row away.
+    let id = ui.id().with("order");
+    let editing = ui.ctx().memory(|m| m.focused().is_some()) || ui.input(|i| i.pointer.any_down());
+    if editing
+        && let Some(o) = ui
+            .data(|d| d.get_temp::<Vec<usize>>(id))
+            .filter(|o| o.len() == order.len())
+    {
+        order = o;
+    }
+    ui.data_mut(|d| d.insert_temp(id, order.clone()));
+    for i in order {
+        let (cur, n) = &mut shot.counts[i];
+        ui.horizontal(|ui| {
+            let w = number(n).speed(0.1).range(0..=99_999);
+            let r = ui.add_sized(vec2(56.0, 22.0), w);
+            changed |= r.changed();
+            // Learn only from a finished edit, not from every keystroke.
+            if r.lost_focus() || r.drag_stopped() {
+                fixed = Some((cur.clone(), *n));
+            }
+            if doubtful[i] {
+                ui.label(RichText::new("проверь").size(12.0).color(BAD));
+            }
+            let name = app
+                .db
+                .as_deref()
+                .and_then(|d| d.currency_name(cur))
+                .unwrap_or(cur);
+            ui.with_layout(rtl(), |ui| {
+                let t = app.rates.exalted(cur).map_or("нет цены".into(), |r| {
+                    money(r * f64::from(*n), &app.rates)
+                });
+                ui.label(small(t));
+                ui.with_layout(ltr(), |ui| {
+                    ui.add(Label::new(RichText::new(name).size(13.0)).truncate());
+                });
+            });
+        });
+    }
+    app.stash.shot = Some(shot);
+    if let Some((id, n)) = fixed {
+        app.corrected(&id, n);
+    }
+    changed
+}
+
+fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
+    let some = !app.stash.items.is_empty();
+    section(
+        ui,
+        "Отдельные вещи",
+        some.then(|| money(app.stash.items_total(&app.rates), &app.rates)),
+    );
+    ui.label(small(format!(
+        "Навести на предмет и нажать {}",
+        app.cfg.add.label()
+    )));
+    let mut changed = false;
+    let mut remove = None;
+    for (i, k) in app.stash.items.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            changed |= ui
+                .add_sized(
+                    vec2(56.0, 22.0),
+                    number(&mut k.count).speed(0.1).range(1..=99_999),
+                )
+                .changed();
+            ui.with_layout(rtl(), |ui| {
+                if ui
+                    .add(egui::Button::new("×").frame(false))
+                    .on_hover_text("Убрать")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                match &mut k.price {
+                    Price::Rate(id) => {
+                        let t = app.rates.exalted(id).map_or("нет цены".into(), |r| {
+                            money(r * f64::from(k.count), &app.rates)
+                        });
+                        ui.label(small(t));
+                    }
+                    Price::Fixed {
+                        amount,
+                        currency: c,
+                    } => {
+                        ui.label(small(currency(c, app.db.as_deref())));
+                        let w = number(amount).speed(0.1).range(0.0..=1e7).max_decimals(2);
+                        changed |= ui.add_sized(vec2(60.0, 22.0), w).changed();
+                    }
+                }
+                ui.with_layout(ltr(), |ui| {
+                    let r = ui.add(Label::new(RichText::new(&k.title).size(13.0)).truncate());
+                    r.on_hover_text(format!("Добавлено: {}", ago(k.added)));
+                });
+            });
+        });
+    }
+    if let Some(i) = remove {
+        app.stash.items.remove(i);
+        changed = true;
+    }
+    changed
+}
+
+fn lots(ui: &mut Ui, app: &mut App) {
+    section(ui, "Мои лоты на сайте", None);
+    ui.label(small("Сумма твоих же цен, в общий итог не входит."));
+    ui.horizontal(|ui| {
+        let w = egui::TextEdit::singleline(&mut app.cfg.account)
+            .hint_text(RichText::new("Имя#1234").color(DIM))
+            .desired_width(220.0);
+        if ui.add(w).lost_focus() {
+            app.actions.push(Action::Apply);
+        }
+        let ready = app.cfg.account.contains('#')
+            && !matches!(app.lots, Look::Busy)
+            && waiting(&app.lots).is_none();
+        if ui
+            .add_enabled(ready, egui::Button::new("Посчитать"))
+            .clicked()
+        {
+            app.load_lots();
+        }
+    });
+    if progress(ui, &app.lots) {
+        let Look::Done(f) = &app.lots else { return };
+        let sum: f64 = f
+            .listings
+            .iter()
+            .filter_map(|l| Some(app.rates.exalted(&l.currency)? * l.amount))
+            .sum();
+        ui.label(strong(money(sum, &app.rates), 16.0).color(GOLD));
+        let mut t = format!("Вещей с ценой: {}", f.listings.len());
+        if f.total as usize > f.listings.len() {
+            t += &format!(" (сайт показал не все {})", f.total);
+        }
+        ui.label(small(t));
+    }
+}
+
+// ---------------------------------------------------------------- rates
+
+fn rates(ui: &mut Ui, app: &mut App) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.rate_filter)
+                .hint_text(RichText::new("Найти валюту, руну, сущность…").color(DIM))
+                .desired_width(240.0),
+        );
+        if app.rates_busy {
+            ui.label(small("Обновляю…"));
+        } else if app.rates.updated > 0 {
+            ui.label(small(format!("poe.ninja: {}", ago(app.rates.updated))));
+        }
+    });
+    if let Some(e) = &app.rates_error {
+        ui.colored_label(BAD, e);
+    }
+    let Some(db) = app.db.clone() else { return };
+    let want = app.rate_filter.to_lowercase().replace('ё', "е");
+    let mut rows: Vec<(&str, f64)> = app
+        .rates
+        .divine
+        .iter()
+        .filter_map(|(id, d)| Some((db.currency_name(id)?, *d)))
+        .filter(|(n, _)| want.is_empty() || n.to_lowercase().replace('ё', "е").contains(&want))
+        .collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    if rows.is_empty() && !app.rates_busy {
+        ui.label("Ничего не нашлось");
+    }
+    let h = ui.available_height().max(200.0);
+    ScrollArea::vertical()
+        .max_height(h)
+        .show_rows(ui, 20.0, rows.len(), |ui, range| {
+            ui.set_width(ui.available_width());
+            for (name, d) in &rows[range] {
+                ui.horizontal(|ui| {
+                    ui.set_height(20.0);
+                    ui.with_layout(rtl(), |ui| {
+                        ui.label(
+                            RichText::new(money(d * app.rates.exalted_per_divine, &app.rates))
+                                .size(13.0)
+                                .color(GOLD),
+                        );
+                        ui.with_layout(ltr(), |ui| {
+                            ui.add(Label::new(RichText::new(*name).size(13.0)).truncate());
+                        });
+                    });
+                });
+            }
+        });
+}
+
+// ---------------------------------------------------------------- settings
+
+fn settings(ui: &mut Ui, app: &mut App) {
+    let mut apply = false;
+    ScrollArea::vertical()
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label("Лига");
+                let mut pick = app.cfg.league.clone();
+                egui::ComboBox::from_id_salt("league")
+                    .width(260.0)
+                    .selected_text(&pick)
+                    .show_ui(ui, |ui| {
+                        for l in &app.leagues {
+                            ui.selectable_value(&mut pick, l.clone(), l);
+                        }
+                    });
+                if pick != app.cfg.league {
+                    app.set_league(pick);
+                }
+            });
+            apply |= ui
+                .checkbox(&mut app.cfg.instant_only, "Только мгновенный выкуп")
+                .changed();
+            apply |= ui
+                .checkbox(
+                    &mut app.cfg.auto_search,
+                    "Искать сразу после нажатия клавиши",
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Искать от");
+                let r = ui.add(
+                    DragValue::new(&mut app.cfg.min_percent)
+                        .range(50..=100)
+                        .suffix("%"),
+                );
+                apply |= r.drag_stopped() || r.lost_focus();
+                ui.label("значения свойства");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Размер окна");
+                for (s, t) in [(0.85, "меньше"), (1.0, "обычный"), (1.2, "больше")]
+                {
+                    if ui
+                        .selectable_label((app.cfg.scale - s).abs() < 0.01, t)
+                        .clicked()
+                    {
+                        app.cfg.scale = s;
+                        apply = true;
+                    }
+                }
+            });
+            let mut auto = app.autostart;
+            if ui
+                .checkbox(&mut auto, "Запускать вместе с Windows")
+                .changed()
+            {
+                app.actions.push(Action::Autostart(auto));
+            }
+            ui.add_space(6.0);
+            section(ui, "Клавиши", None);
+            for s in Slot::ALL {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.title()).size(13.0));
+                    ui.with_layout(rtl(), |ui| {
+                        let on = app.rebinding == Some(s);
+                        let t = if on {
+                            "нажми сочетание…".into()
+                        } else {
+                            app.cfg.key(s).label()
+                        };
+                        if ui
+                            .add_sized(vec2(150.0, 24.0), egui::Button::new(t).selected(on))
+                            .clicked()
+                        {
+                            app.rebinding = if on { None } else { Some(s) };
+                        }
+                    });
+                });
+            }
+            ui.label(small(
+                "Нужны Ctrl или Alt, либо клавиша F1–F24. Esc закрывает окно.",
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Папка с данными").clicked() {
+                    app.actions
+                        .push(Action::Open(crate::store::dir().display().to_string()));
+                }
+                if ui.button("Выйти из программы").clicked() {
+                    app.actions.push(Action::Quit);
+                }
+            });
+            ui.label(small(concat!("Версия ", env!("CARGO_PKG_VERSION"))));
+            // Wording required by the GGG developer policy.
+            ui.label(small(
+                "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.",
+            ));
+        });
+    if apply {
+        app.actions.push(Action::Apply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_read_naturally() {
+        assert_eq!(num(1.559), "1,56");
+        assert_eq!(num(12.75), "12,8");
+        assert_eq!(num(3.0), "3");
+        assert_eq!(num(158_726.0), "158\u{a0}726");
+        assert_eq!(num(-1234.0), "-1\u{a0}234");
+        assert_eq!(num(0.0032), "0,0032");
+    }
+}

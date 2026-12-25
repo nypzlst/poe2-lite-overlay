@@ -1,0 +1,333 @@
+//! Dictionaries published by the trade site: stats, base types and currency.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::text::{self, Line, Roll};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Explicit,
+    Implicit,
+    Fractured,
+    Desecrated,
+    Crafted,
+    Enchant,
+    Rune,
+    Sanctum,
+}
+
+impl Kind {
+    fn from_group(id: &str) -> Option<Self> {
+        Some(match id {
+            "explicit" => Self::Explicit,
+            "implicit" => Self::Implicit,
+            "fractured" => Self::Fractured,
+            "desecrated" => Self::Desecrated,
+            "crafted" => Self::Crafted,
+            "enchant" => Self::Enchant,
+            "rune" => Self::Rune,
+            "sanctum" => Self::Sanctum,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Groups<T> {
+    pub result: Vec<Group<T>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Group<T> {
+    pub id: String,
+    pub entries: Vec<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RawStat {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RawItem {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RawStatic {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+struct Stat {
+    id: String,
+    kind: Kind,
+    key: String,
+    note: Option<&'static str>,
+    /// `None` for a placeholder, `Some` for a number that is part of the text.
+    slots: Vec<Option<f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatMatch {
+    /// Usually one id; several when the site has identically worded stats.
+    pub ids: Vec<String>,
+    pub value: Option<f64>,
+    pub range: Option<(f64, f64)>,
+}
+
+#[derive(Default)]
+pub struct Db {
+    stats: Vec<Stat>,
+    by_key: HashMap<String, Vec<u32>>,
+    by_stem: HashMap<String, Vec<u32>>,
+    /// Base type (lower-case) -> (shown name, item group).
+    bases: HashMap<String, (String, String)>,
+    /// Currency name (lower-case) -> trade id.
+    currency: HashMap<String, String>,
+    currency_names: HashMap<String, String>,
+}
+
+/// Words that flip the sign of a stat: the site stores only one form.
+const OPPOSITES: [(&str, &str); 4] = [
+    ("уменьшение", "увеличение"),
+    ("снижение", "повышение"),
+    ("понижение", "повышение"),
+    ("меньше", "больше"),
+];
+
+impl Db {
+    pub fn new(stats: Groups<RawStat>, items: Groups<RawItem>, stat: Groups<RawStatic>) -> Self {
+        let mut db = Self::default();
+        for g in stats.result {
+            let Some(kind) = Kind::from_group(&g.id) else {
+                continue;
+            };
+            for e in g.entries {
+                let (body, note) = text::split_note(&e.text);
+                let slots = slots(body);
+                let key = text::parse_line(body).key;
+                let n = db.stats.len() as u32;
+                db.by_stem.entry(text::stem(&key)).or_default().push(n);
+                db.by_key.entry(key.clone()).or_default().push(n);
+                db.stats.push(Stat {
+                    id: e.id,
+                    kind,
+                    key,
+                    note,
+                    slots,
+                });
+            }
+        }
+        for g in items.result {
+            for e in g.entries {
+                if let Some(b) = e.base {
+                    db.bases
+                        .entry(text::name_key(&b))
+                        .or_insert((b, g.id.clone()));
+                }
+            }
+        }
+        for e in stat.result.into_iter().flat_map(|g| g.entries) {
+            if !e.text.is_empty() && e.id != "sep" {
+                db.currency
+                    .entry(text::name_key(&e.text))
+                    .or_insert(e.id.clone());
+                db.currency_names.entry(e.id).or_insert(e.text);
+            }
+        }
+        db
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stats.is_empty()
+    }
+
+    pub fn currency_id(&self, name: &str) -> Option<&str> {
+        self.currency.get(&text::name_key(name)).map(String::as_str)
+    }
+
+    pub fn currency_name(&self, id: &str) -> Option<&str> {
+        self.currency_names.get(id).map(String::as_str)
+    }
+
+    /// Exact base type, or the longest one contained in a magic item's name.
+    pub fn base(&self, name: &str) -> Option<(&str, &str)> {
+        let key = text::name_key(name);
+        if let Some((b, g)) = self.bases.get(&key) {
+            return Some((b, g));
+        }
+        let words: Vec<&str> = key.split(' ').collect();
+        for len in (1..words.len()).rev() {
+            for w in words.windows(len) {
+                if let Some((b, g)) = self.bases.get(&w.join(" ")) {
+                    return Some((b, g));
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds the trade stat for one modifier (one or several lines of text).
+    pub fn find(&self, kind: Kind, category: Option<&str>, text: &str) -> Option<StatMatch> {
+        let line = text::parse_line(text);
+        // The wider "explicit" pool is what buyers compare against; special
+        // kinds are only used when the stat has no explicit twin.
+        let kinds: &[Kind] = match kind {
+            Kind::Fractured => &[Kind::Explicit, Kind::Fractured],
+            Kind::Desecrated => &[Kind::Explicit, Kind::Desecrated],
+            Kind::Crafted => &[Kind::Explicit, Kind::Crafted],
+            Kind::Explicit => &[Kind::Explicit, Kind::Desecrated, Kind::Sanctum],
+            Kind::Implicit => &[Kind::Implicit],
+            Kind::Enchant => &[Kind::Enchant],
+            Kind::Rune => &[Kind::Rune],
+            Kind::Sanctum => &[Kind::Sanctum],
+        };
+        for &k in kinds {
+            if let Some(m) = self.find_exact(k, category, &line, 1.0) {
+                return Some(m);
+            }
+        }
+        for &k in kinds {
+            for (from, to) in OPPOSITES {
+                for (from, to) in [(from, to), (to, from)] {
+                    if line.key.contains(from) {
+                        let l = Line {
+                            key: line.key.replace(from, to),
+                            rolls: line.rolls.clone(),
+                        };
+                        if let Some(m) = self.find_exact(k, category, &l, -1.0) {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+        kinds
+            .iter()
+            .find_map(|&k| self.find_similar(k, category, &line))
+    }
+
+    fn find_exact(&self, k: Kind, cat: Option<&str>, l: &Line, sign: f64) -> Option<StatMatch> {
+        let found = self.by_key.get(&l.key)?;
+        self.pick(found.iter().copied(), k, cat, l, sign)
+    }
+
+    fn find_similar(&self, k: Kind, cat: Option<&str>, l: &Line) -> Option<StatMatch> {
+        let found = self.by_stem.get(&text::stem(&l.key))?;
+        let ranked = found
+            .iter()
+            .filter(|&&n| self.stats[n as usize].kind == k)
+            .map(|&n| (text::distance(&self.stats[n as usize].key, &l.key), n));
+        let best = ranked.clone().map(|(d, _)| d).min()?;
+        if best * 5 > l.key.chars().count() {
+            return None;
+        }
+        self.pick(
+            ranked.filter(|&(d, _)| d == best).map(|(_, n)| n),
+            k,
+            cat,
+            l,
+            1.0,
+        )
+    }
+
+    fn pick(
+        &self,
+        found: impl Iterator<Item = u32>,
+        kind: Kind,
+        cat: Option<&str>,
+        line: &Line,
+        sign: f64,
+    ) -> Option<StatMatch> {
+        let fits: Vec<&Stat> = found
+            .map(|n| &self.stats[n as usize])
+            .filter(|s| s.kind == kind && constants_agree(&s.slots, &line.rolls))
+            .collect();
+        let best = fits.iter().map(|s| note_rank(s, cat)).min()?;
+        let fits: Vec<&Stat> = fits
+            .into_iter()
+            .filter(|s| note_rank(s, cat) == best)
+            .collect();
+        let (value, range) = combine(&fits[0].slots, &line.rolls, sign);
+        Some(StatMatch {
+            ids: fits.iter().map(|s| s.id.clone()).collect(),
+            value,
+            range,
+        })
+    }
+}
+
+/// Which numbers of a site text are placeholders and which are literal.
+fn slots(body: &str) -> Vec<Option<f64>> {
+    // `#` is swapped for an improbable number so both keep their order.
+    const MARK: f64 = 987_654_321.0;
+    text::parse_line(&body.replace("+#", "#").replace('#', "987654321"))
+        .rolls
+        .iter()
+        .map(|r| (r.value.abs() != MARK).then_some(r.value))
+        .collect()
+}
+
+fn constants_agree(slots: &[Option<f64>], rolls: &[Roll]) -> bool {
+    slots.len() == rolls.len()
+        && slots
+            .iter()
+            .zip(rolls)
+            .all(|(s, r)| s.is_none_or(|v| (v - r.value).abs() < 1e-6))
+}
+
+/// "from # to #" stats are searched by their average on the trade site.
+fn combine(slots: &[Option<f64>], rolls: &[Roll], sign: f64) -> (Option<f64>, Option<(f64, f64)>) {
+    let r: Vec<&Roll> = slots
+        .iter()
+        .zip(rolls)
+        .filter(|(s, _)| s.is_none())
+        .map(|(_, r)| r)
+        .collect();
+    if r.is_empty() {
+        return (None, None);
+    }
+    let n = r.len() as f64;
+    let value = sign * r.iter().map(|r| r.value).sum::<f64>() / n;
+    let range = r
+        .iter()
+        .map(|r| r.range)
+        .collect::<Option<Vec<_>>>()
+        .map(|v| {
+            let a = sign * v.iter().map(|x| x.0).sum::<f64>() / n;
+            let b = sign * v.iter().map(|x| x.1).sum::<f64>() / n;
+            (a.min(b), a.max(b))
+        });
+    (Some(value), range)
+}
+
+/// Lower is better. Tells local stats from global ones by item category.
+fn note_rank(s: &Stat, cat: Option<&str>) -> u8 {
+    let cat = cat.unwrap_or("");
+    let armour = cat.starts_with("armour.") && cat != "armour.quiver";
+    let weapon = cat.starts_with("weapon.");
+    let is = |words: &[&str]| words.iter().any(|w| s.key.contains(w));
+    let fits = match s.note {
+        None => return 1,
+        Some("На предмете") => {
+            (armour && is(&["броне", "брони", "уклонени", "энергетическ", "блока"]))
+                || (weapon && is(&["меткост", "скорости атаки", "добивание"]))
+        }
+        Some("Доспехи") => armour,
+        Some("Оружие") => weapon,
+        Some("Бижутерия") => cat.starts_with("accessory."),
+        Some("Самоцвет") => cat == "jewel",
+        Some("Оберег") => cat == "flask.charm",
+        Some("Флакон") => cat.starts_with("flask."),
+        Some(_) => return 1,
+    };
+    if fits { 0 } else { 2 }
+}

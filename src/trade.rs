@@ -1,0 +1,463 @@
+//! Trade-site client. One search per user action, within the site's limits.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::http::{Client, Response, encode};
+
+pub const HOST: &str = "ru.pathofexile.com";
+const PAGE: usize = 10;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// The site asked to wait this many seconds.
+    Wait(u64),
+    Other(String),
+}
+
+impl From<String> for Error {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub amount: f64,
+    pub currency: String,
+    /// Unix time the item was listed.
+    pub listed: u64,
+    pub seller: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub id: String,
+    pub total: u64,
+    pub listings: Vec<Listing>,
+}
+
+struct Rule {
+    max: usize,
+    period: Duration,
+}
+
+struct Policy {
+    rules: Vec<Rule>,
+    hits: VecDeque<Instant>,
+    blocked: Option<Instant>,
+}
+
+impl Policy {
+    fn new(spec: &str) -> Self {
+        Self {
+            rules: parse_rules(spec),
+            hits: VecDeque::new(),
+            blocked: None,
+        }
+    }
+
+    /// How long to hold the next request to stay one below every limit.
+    fn wait(&mut self, now: Instant) -> Duration {
+        let longest = self
+            .rules
+            .iter()
+            .map(|r| r.period)
+            .max()
+            .unwrap_or_default();
+        while self
+            .hits
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > longest)
+        {
+            self.hits.pop_front();
+        }
+        let mut wait = self
+            .blocked
+            .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        for r in &self.rules {
+            let allowed = r.max.saturating_sub(1).max(1);
+            let recent = self
+                .hits
+                .iter()
+                .filter(|t| now.duration_since(**t) < r.period)
+                .count();
+            if recent >= allowed {
+                // The request that has to leave the window before we may go on.
+                let oldest = self.hits[self.hits.len() - allowed];
+                wait = wait.max(r.period.saturating_sub(now.duration_since(oldest)));
+            }
+        }
+        wait
+    }
+
+    fn learn(&mut self, r: &Response, now: Instant) {
+        self.hits.push_back(now);
+        let header = |n: &str| r.headers.get(n).map(String::as_str);
+        if let Some(spec) = header("x-rate-limit-ip") {
+            let rules = parse_rules(spec);
+            if !rules.is_empty() {
+                self.rules = rules;
+            }
+        }
+        // Requests from the browser count too: trust the site's own counter.
+        if let Some(state) = header("x-rate-limit-ip-state") {
+            let mut shorter = Duration::ZERO;
+            for (rule, s) in self.rules.iter().zip(state.split(',')) {
+                let mut n = s.split(':').filter_map(|x| x.parse::<u64>().ok());
+                let used = n.next().unwrap_or(0) as usize;
+                let ban = n.nth(1).unwrap_or(0);
+                let ours = self
+                    .hits
+                    .iter()
+                    .filter(|t| now.duration_since(**t) < rule.period)
+                    .count();
+                // Hits only this window knows about are older than the
+                // previous, shorter window.
+                let when = now.checked_sub(shorter).unwrap_or(now);
+                for _ in ours..used.min(rule.max) {
+                    self.hits.push_back(when);
+                }
+                shorter = rule.period;
+                if ban > 0 {
+                    self.blocked = Some(now + Duration::from_secs(ban));
+                }
+            }
+            self.hits.make_contiguous().sort_unstable();
+        }
+        if r.status == 429 {
+            let s = header("retry-after")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            self.blocked = Some(now + Duration::from_secs(s));
+        }
+    }
+}
+
+/// `5:10:60,15:60:300` = at most 5 requests in 10 s, 15 in 60 s.
+fn parse_rules(spec: &str) -> Vec<Rule> {
+    spec.split(',')
+        .filter_map(|r| {
+            let mut n = r.split(':').map(|x| x.trim().parse::<u64>().ok());
+            Some(Rule {
+                max: n.next()?? as usize,
+                period: Duration::from_secs(n.next()??),
+            })
+        })
+        .collect()
+}
+
+pub struct Trade {
+    policies: HashMap<&'static str, Policy>,
+}
+
+impl Default for Trade {
+    fn default() -> Self {
+        let policies = HashMap::from([
+            (
+                "search",
+                Policy::new("5:10:60,15:60:300,30:300:1800,600:21600:3600"),
+            ),
+            (
+                "fetch",
+                Policy::new("12:4:10,16:12:300,50:300:300,1000:21600:1800"),
+            ),
+        ]);
+        Self { policies }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchReply {
+    id: String,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    result: Vec<String>,
+}
+
+impl Trade {
+    fn guarded(
+        &mut self,
+        policy: &'static str,
+        patient: bool,
+        call: impl FnOnce() -> Result<Response, String>,
+    ) -> Result<Vec<u8>, Error> {
+        let p = self.policies.get_mut(policy).expect("known policy");
+        let wait = p.wait(Instant::now());
+        if !wait.is_zero() {
+            // Short pauses are invisible to the user, long ones are reported.
+            if !patient && wait > Duration::from_secs(2) {
+                return Err(Error::Wait(wait.as_secs() + 1));
+            }
+            std::thread::sleep(wait);
+        }
+        let r = call()?;
+        p.learn(&r, Instant::now());
+        match r.status {
+            200 => Ok(r.body),
+            429 => Err(Error::Wait(p.wait(Instant::now()).as_secs() + 1)),
+            403 => Err(Error::Other(
+                "Сайт торговли отклонил запрос (403). Открой поиск в браузере.".into(),
+            )),
+            s => Err(Error::Other(
+                site_message(&r.body).unwrap_or(format!("Сайт торговли ответил {s}")),
+            )),
+        }
+    }
+
+    fn search(&mut self, http: &Client, league: &str, body: &Value) -> Result<SearchReply, Error> {
+        let path = format!("/api/trade2/search/poe2/{}", encode(league));
+        let raw = self.guarded("search", false, || {
+            http.post_json(HOST, &path, &body.to_string())
+        })?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| Error::Other(format!("Непонятный ответ сайта: {e}")))
+    }
+
+    fn fetch(
+        &mut self,
+        http: &Client,
+        id: &str,
+        items: &[String],
+        patient: bool,
+    ) -> Result<Vec<Listing>, Error> {
+        let path = format!(
+            "/api/trade2/fetch/{}?query={}&realm=poe2",
+            items.join(","),
+            encode(id)
+        );
+        let raw = self.guarded("fetch", patient, || http.get(HOST, &path))?;
+        let v: Value = serde_json::from_slice(&raw).map_err(|e| Error::Other(e.to_string()))?;
+        Ok(v["result"]
+            .as_array()
+            .map(|a| a.iter().filter_map(listing).collect())
+            .unwrap_or_default())
+    }
+
+    /// Cheapest listings first; two pages are enough to see the price level.
+    pub fn price_check(
+        &mut self,
+        http: &Client,
+        league: &str,
+        body: &Value,
+    ) -> Result<Found, Error> {
+        let r = self.search(http, league, body)?;
+        let mut listings = vec![];
+        for page in r.result.chunks(PAGE).take(2) {
+            match self.fetch(http, &r.id, page, false) {
+                Ok(l) => listings.extend(l),
+                Err(e) if listings.is_empty() => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(Found {
+            id: r.id,
+            total: r.total,
+            listings,
+        })
+    }
+
+    /// Everything the account has listed with a price (the site returns up to 100).
+    pub fn account(&mut self, http: &Client, league: &str, account: &str) -> Result<Found, Error> {
+        let body = json!({
+            "query": {
+                "status": {"option": "any"},
+                "stats": [{"type": "and", "filters": []}],
+                "filters": {"trade_filters": {"filters": {"account": {"input": account}}}}
+            },
+            "sort": {"price": "desc"}
+        });
+        let r = self.search(http, league, &body)?;
+        let mut listings = vec![];
+        for page in r.result.chunks(PAGE) {
+            listings.extend(self.fetch(http, &r.id, page, true)?);
+        }
+        Ok(Found {
+            id: r.id,
+            total: r.total,
+            listings,
+        })
+    }
+}
+
+fn site_message(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    Some(v["error"]["message"].as_str()?.lines().next()?.to_owned())
+}
+
+fn listing(v: &Value) -> Option<Listing> {
+    let l = &v["listing"];
+    let item = &v["item"];
+    let title = match (
+        item["name"].as_str().unwrap_or(""),
+        item["typeLine"].as_str().unwrap_or(""),
+    ) {
+        ("", t) => t.to_owned(),
+        (n, t) => format!("{n}, {t}"),
+    };
+    Some(Listing {
+        amount: l["price"]["amount"].as_f64()?,
+        currency: l["price"]["currency"].as_str()?.to_owned(),
+        listed: l["indexed"].as_str().and_then(parse_time).unwrap_or(0),
+        seller: l["account"]["name"].as_str().unwrap_or_default().to_owned(),
+        title,
+    })
+}
+
+/// `2026-12-20T05:34:33Z` -> unix seconds.
+fn parse_time(s: &str) -> Option<u64> {
+    let n: Vec<i64> = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .take(6)
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let [y, m, d, hh, mm, ss] = n[..] else {
+        return None;
+    };
+    // Days from civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from(days * 86_400 + hh * 3_600 + mm * 60 + ss).ok()
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn page_url(league: &str, id: &str) -> String {
+    format!(
+        "https://{HOST}/trade2/search/poe2/{}/{}",
+        encode(league),
+        encode(id)
+    )
+}
+
+/// Median of the cheapest listings, one per seller, priced in one unit.
+/// Repeated listings by one seller are a common way to fake a price level.
+pub fn typical(listings: &[Listing], rate: impl Fn(&str) -> Option<f64>) -> Option<(f64, usize)> {
+    let mut seen: Vec<&str> = vec![];
+    let mut v = vec![];
+    for l in listings {
+        if seen.contains(&l.seller.as_str()) {
+            continue;
+        }
+        if let Some(r) = rate(&l.currency) {
+            seen.push(&l.seller);
+            v.push(l.amount * r);
+        }
+    }
+    v.sort_by(f64::total_cmp);
+    v.truncate(10);
+    let n = v.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some((v[n / 2], n)),
+        _ => Some((f64::midpoint(v[n / 2 - 1], v[n / 2]), n)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time() {
+        assert_eq!(parse_time("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(parse_time("2026-12-20T05:34:33Z"), Some(1_797_744_873));
+        assert_eq!(parse_time("мусор"), None);
+    }
+
+    #[test]
+    fn limiter_stays_below_the_limit() {
+        let mut p = Policy::new("3:10:60,5:60:300");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        assert!(p.wait(t).is_zero());
+        p.hits.extend([at(0), at(1)]);
+        assert_eq!(p.wait(at(2)), Duration::from_secs(8));
+        assert!(p.wait(at(10)).is_zero());
+        p.hits.extend([at(20), at(40)]);
+        assert_eq!(p.wait(at(41)), Duration::from_secs(19));
+    }
+
+    #[test]
+    fn limiter_obeys_the_server() {
+        let mut p = Policy::new("5:10:60");
+        let t = Instant::now();
+        let headers = HashMap::from([
+            ("x-rate-limit-ip".into(), "8:10:60".into()),
+            ("x-rate-limit-ip-state".into(), "7:10:0".into()),
+        ]);
+        p.learn(
+            &Response {
+                status: 200,
+                headers,
+                body: vec![],
+            },
+            t,
+        );
+        assert_eq!(p.rules[0].max, 8);
+        assert!(!p.wait(t).is_zero(), "чужие запросы тоже считаются");
+        let headers = HashMap::from([("retry-after".into(), "30".into())]);
+        p.learn(
+            &Response {
+                status: 429,
+                headers,
+                body: vec![],
+            },
+            t,
+        );
+        assert_eq!(p.wait(t), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn old_requests_do_not_block_short_windows() {
+        let mut p = Policy::new("5:10:60,15:60:300,30:300:1800");
+        let t = Instant::now() + Duration::from_secs(1000);
+        let state = (
+            "x-rate-limit-ip-state".into(),
+            "1:10:0,1:60:0,12:300:0".into(),
+        );
+        p.learn(
+            &Response {
+                status: 200,
+                headers: HashMap::from([state]),
+                body: vec![],
+            },
+            t,
+        );
+        assert_eq!(p.hits.len(), 12);
+        assert!(p.wait(t).is_zero());
+    }
+
+    #[test]
+    fn one_seller_cannot_set_the_price() {
+        let l = |amount, seller: &str| Listing {
+            amount,
+            currency: "exalted".into(),
+            listed: 0,
+            seller: seller.into(),
+            title: String::new(),
+        };
+        let v = [
+            l(1.0, "a"),
+            l(1.0, "a"),
+            l(1.0, "a"),
+            l(10.0, "b"),
+            l(12.0, "c"),
+        ];
+        assert_eq!(typical(&v, |_| Some(1.0)), Some((10.0, 3)));
+        assert_eq!(typical(&v, |_| None), None);
+    }
+}
