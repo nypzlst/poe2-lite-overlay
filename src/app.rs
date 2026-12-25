@@ -586,11 +586,7 @@ impl App {
                 check: !s.sure,
                 cells: s.cells,
             });
-            digits.push((s.cells == 1 && !s.glyphs.is_empty()).then_some(Number {
-                count: s.count,
-                sure: s.sure,
-                glyphs: s.glyphs,
-            }));
+            digits.push(s.number);
         }
         let i = self.stash.put(Counted {
             id: 0,

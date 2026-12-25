@@ -332,12 +332,14 @@ mod tests {
     #[test]
     fn a_tab_counted_again_takes_its_old_place() {
         let r = rates();
-        let mut s = Stash::default();
-        s.shot = Some(Shot {
-            time: 1,
-            counts: vec![("chaos".into(), 10)],
-        });
-        let mut s = s.upgraded();
+        let old = Stash {
+            shot: Some(Shot {
+                time: 1,
+                counts: vec![("chaos".into(), 10)],
+            }),
+            ..Stash::default()
+        };
+        let mut s = old.upgraded();
         assert_eq!(s.put(tab(Kind::Currency, label(1), &[("chaos", 20)])), 0);
         assert_eq!(
             s.put(tab(Kind::Grid, label(2), &[("divine", 1), ("a|b", 1)])),

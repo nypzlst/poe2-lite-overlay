@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::pictures::Book;
-use crate::vision::{BASE, Glyph, Picture, Reader, SLOTS, locate};
+use crate::vision::{BASE, Number, Picture, Reader, SLOTS, locate};
 
 /// Sizes below were measured in a window of this height and scale with it.
 const REF: f32 = 1440.0;
@@ -46,8 +46,8 @@ pub struct Stack {
     pub sure: bool,
     /// How many cells were added up.
     pub cells: u32,
-    /// Digits, if it was a single cell.
-    pub glyphs: Vec<Glyph>,
+    /// As it was read, if it was a single cell.
+    pub number: Option<Number>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +63,21 @@ struct Cell {
     cx: f32,
     cy: f32,
     side: f32,
+    /// Where the centre of an ordinary cell with the same upper left corner
+    /// would be: the number keeps its distance from that corner.
+    number: (f32, f32),
+}
+
+impl Cell {
+    fn new(x: f32, y: f32, side: f32, k: f32) -> Self {
+        let half = (SIDE / 2.0 - 0.5) * k;
+        Self {
+            cx: x + side / 2.0,
+            cy: y + side / 2.0,
+            side,
+            number: (x + half, y + half),
+        }
+    }
 }
 
 fn light(c: [u8; 3]) -> i32 {
@@ -94,7 +109,9 @@ impl Label {
         let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
         let one = |c: &[u8]| Some(hex(c[0])? << 4 | hex(c[1])?);
         let all: Option<Vec<_>> = b
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|c| Some([one(&c[..2])?, one(&c[2..4])?, one(&c[4..])?]))
             .collect();
         all.filter(|v| self.w > 0 && v.len().is_multiple_of(self.w))
@@ -244,10 +261,11 @@ fn grid_cells(p: &Picture, k: f32, down: i32, n: usize) -> Vec<Cell> {
     let pitch = PITCH * CELLS as f32 / n as f32 * k;
     let side = pitch - (PITCH - SIDE) * k;
     (0..n * n)
-        .map(|i| Cell {
-            cx: GRID.0 * k + ((i % n) as f32 + 0.5) * pitch,
-            cy: GRID.1 * k + ((i / n) as f32 + 0.5) * pitch + down as f32,
-            side,
+        .map(|i| {
+            let edge = (PITCH - SIDE) / 2.0 * k;
+            let x = GRID.0 * k + (i % n) as f32 * pitch + edge;
+            let y = GRID.1 * k + (i / n) as f32 * pitch + edge + down as f32;
+            Cell::new(x, y, side, k)
         })
         .filter(|c| {
             let (x0, y0) = ((c.cx - side / 2.0) as i32, (c.cy - side / 2.0) as i32);
@@ -258,8 +276,8 @@ fn grid_cells(p: &Picture, k: f32, down: i32, n: usize) -> Vec<Cell> {
         .collect()
 }
 
-/// Navy squares anywhere in the panel: navy in all four corners and none
-/// right outside.
+/// Navy squares anywhere in the panel. Slots of special tabs are a little
+/// smaller than ordinary cells, but all of one tab have the same size.
 fn loose_cells(p: &Picture, k: f32, line: i32) -> Vec<Cell> {
     let (w, h) = ((PANEL.0 * k) as usize, (PANEL.1 * k) as usize + 1);
     let mut sum = vec![0u32; (w + 1) * (h + 1)];
@@ -276,42 +294,57 @@ fn loose_cells(p: &Picture, k: f32, line: i32) -> Vec<Cell> {
         let at = |x: usize, y: usize| sum[y * (w + 1) + x];
         (at(x1, y1) + at(x0, y0) - at(x1, y0) - at(x0, y1)) as f32
     };
-    let side = (SIDE * k).round() as i32;
-    let c = (side as f32 * 0.15).round() as i32;
-    let mut all: Vec<(f32, i32, i32)> = vec![];
-    for y in line + 2..h as i32 - side {
-        for x in 2..w as i32 - side {
-            let far = side - c;
-            let corners = [(0, 0), (far, 0), (0, far), (far, far)].map(|(dx, dy)| {
-                let n = count(x + dx, y + dy, c, c);
-                n / (c * c) as f32
-            });
-            if corners.iter().any(|v| *v < 0.3) {
-                continue;
-            }
-            let around =
-                count(x - 2, y - 2, side + 4, side + 4) - count(x - 1, y - 1, side + 2, side + 2);
-            let score = corners.iter().sum::<f32>() / 4.0 - around / (4 * side) as f32;
-            if score > 0.3 {
-                all.push((score, x, y));
+    let squares = |side: i32| {
+        let c = (side as f32 * 0.15).round() as i32;
+        let mut all: Vec<(f32, i32, i32)> = vec![];
+        for y in line + 2..h as i32 - side {
+            for x in 2..w as i32 - side {
+                // A glowing icon in a gilded slot leaves little of the
+                // background, empty slots have none at all.
+                let mut score = 0.0;
+                let real = [(0, 0), (1, 1), (1, 0), (0, 1)].iter().all(|&(i, j)| {
+                    let (cx, cy) = (x + i * (side - c), y + j * (side - c));
+                    let inside = count(cx, cy, c, c) / (c * c) as f32;
+                    if inside < 0.12 {
+                        return false;
+                    }
+                    // The two sides of the corner that look out of the cell.
+                    let out = count(x - 3 + i * (side + 4), cy, 2, c)
+                        + count(cx, y - 3 + j * (side + 4), c, 2);
+                    let out = out / (4 * c) as f32;
+                    score += inside - out;
+                    out < inside / 3.0
+                });
+                if real {
+                    all.push((score, x, y));
+                }
             }
         }
-    }
-    all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut out: Vec<(i32, i32)> = vec![];
-    for (_, x, y) in all {
-        let clear = |o: &(i32, i32)| (o.0 - x).abs().max((o.1 - y).abs()) * 10 > side * 8;
-        if out.iter().all(clear) {
-            out.push((x, y));
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out: Vec<(i32, i32)> = vec![];
+        let mut total = 0.0;
+        for (score, x, y) in all {
+            let clear = |o: &(i32, i32)| (o.0 - x).abs().max((o.1 - y).abs()) * 10 > side * 8;
+            if out.iter().all(clear) {
+                out.push((x, y));
+                total += score;
+            }
         }
-    }
+        (total, side, out)
+    };
+    let size = |s: i32| squares((s as f32 * k).round() as i32);
+    let better = |a: &(f32, i32, Vec<_>), b: &(f32, i32, Vec<_>)| a.0.total_cmp(&b.0);
+    let rough = [61, 64, 67, 70].map(|s| (s, size(s)));
+    let Some((s, first)) = rough.into_iter().max_by(|a, b| better(&a.1, &b.1)) else {
+        return vec![];
+    };
+    let fine = [size(s - 1), first, size(s + 1)];
+    let Some((_, side, mut out)) = fine.into_iter().max_by(better) else {
+        return vec![];
+    };
     out.sort_by_key(|(x, y)| (*y, *x));
     out.into_iter()
-        .map(|(x, y)| Cell {
-            cx: x as f32 + side as f32 / 2.0,
-            cy: y as f32 + side as f32 / 2.0,
-            side: side as f32,
-        })
+        .map(|(x, y)| Cell::new(x as f32, y as f32, side as f32, k))
         .collect()
 }
 
@@ -389,7 +422,7 @@ fn put(all: &mut Vec<Stack>, new: Stack) {
             s.count += new.count;
             s.sure &= new.sure;
             s.cells += 1;
-            s.glyphs.clear();
+            s.number = None;
         }
         None => all.push(new),
     }
@@ -409,13 +442,6 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
         tries.push(usual);
     }
     let mut found = None;
-    if std::env::var_os("TABS").is_some() {
-        eprintln!("линии {tries:?}, обычная {usual}");
-        for l in &tries {
-            let d = l - usual;
-            eprintln!("  {l}: сетка {:.2} {:.2} {:.2} {:.2}, валюта {:?}", borders(p, k, d, 0.0), borders(p, k, d, PITCH*0.25), borders(p, k, d, PITCH*0.5), borders(p, k, d, PITCH*0.75), locate(p, (d as f32 / small).round() as i32));
-        }
-    }
     for &line in &tries {
         let down = if (line - usual).abs() <= 2 {
             0
@@ -445,17 +471,39 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
         cells = loose_cells(p, k, line).into_iter().filter(free).collect();
     }
     let mut strangers = 0;
+    let mut usual_way = None;
     for c in cells.iter().filter(|_| book.is_some()) {
         let full = c.side / (SIDE * k);
-        // A quad tab has smaller digits, by how much is not known.
-        let sizes: &[f32] = if full > 0.9 { &[1.0] } else { &[0.5, 0.6, 0.7] };
-        let number = sizes
-            .iter()
-            .filter_map(|f| {
-                let d = 24.0 * small * (f - full);
-                reader.number(p, c.cx + d, c.cy + d, small * f)
-            })
-            .max_by_key(|n| (n.sure, n.glyphs.len()));
+        // A quad tab has smaller digits, by how much is not known; the edges
+        // of a glowing slot are only roughly known. What worked for the last
+        // cell comes first.
+        let sizes: &[f32] = if full > 0.8 { &[1.0] } else { &[0.5, 0.6, 0.7] };
+        let steps: &[f32] = if kind == Kind::Special {
+            &[0.0, -4.0, 4.0]
+        } else {
+            &[0.0]
+        };
+        let all = sizes.iter().flat_map(|f| {
+            let ys = steps.iter();
+            ys.flat_map(move |y| steps.iter().map(move |x| (*f, *x, *y)))
+        });
+        let mut number: Option<Number> = None;
+        for way in usual_way.into_iter().chain(all) {
+            let (f, dx, dy) = way;
+            let (x, y) = c.number;
+            // Smaller digits stand closer to the corner.
+            let d = 32.0 * k * (f - 1.0);
+            let n = reader.number(p, x + d + dx * k, y + d + dy * k, small * f);
+            let Some(n) = n.filter(|n| number.as_ref().is_none_or(|o| n.score > o.score)) else {
+                continue;
+            };
+            let done = n.sure;
+            number = Some(n);
+            if done {
+                usual_way = Some(way);
+                break;
+            }
+        }
         let known = book.and_then(|b| b.find(p, c.cx, c.cy, c.side));
         match (known, number) {
             // No number and no picture: an item, not a stack.
@@ -463,7 +511,7 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
             (None, Some(n)) => strangers += usize::from(n.sure),
             (Some(m), _) if m.ids.is_empty() => {}
             (Some(m), n) => {
-                let sure = n.as_ref().is_some_and(|n| n.sure);
+                let sure = m.sure && n.as_ref().is_some_and(|n| n.sure);
                 put(
                     &mut stacks,
                     Stack {
@@ -471,7 +519,7 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
                         count: n.as_ref().map_or(1, |n| n.count),
                         sure,
                         cells: 1,
-                        glyphs: n.map(|n| n.glyphs).unwrap_or_default(),
+                        number: n,
                     },
                 );
             }
@@ -502,12 +550,12 @@ fn fixed_slots(p: &Picture, r: &Reader, k: f32, (dx, dy): (i32, i32)) -> (Vec<St
                     count: n.count,
                     sure: n.sure,
                     cells: 1,
-                    glyphs: n.glyphs,
+                    number: Some(n),
                 },
             );
         }
         let side = SIDE * k * BASE / REF;
-        cells.push(Cell { cx, cy, side });
+        cells.push(Cell::new(cx - side / 2.0, cy - side / 2.0, side, k));
     }
     (stacks, cells)
 }

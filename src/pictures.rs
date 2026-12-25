@@ -19,8 +19,9 @@ pub const NAVY: [u8; 3] = [3, 4, 28];
 /// Enough to see that it is the same picture, even under a long number:
 /// real matches reach 0.88 and more, foreign items stay below 0.67.
 const ALIKE: f32 = 0.8;
-/// Pictures this much closer than the runner-up are told apart for sure.
-const APART: f32 = 1.5;
+/// Pictures more alike than this cannot be told apart in the stash. There are
+/// recolours at 0.96 that still can.
+const TWINS: f32 = 0.993;
 
 /// Colours of a square, top to bottom, left to right.
 pub type Raw = [u8; BYTES];
@@ -48,7 +49,7 @@ pub fn print(x0: f32, y0: f32, side: f32, at: impl Fn(i32, i32) -> [f32; 3]) -> 
     let step = side / SIDE as f32;
     let part = |i: i32, a: f32| ((i as f32 + 1.0).min(a + step) - (i as f32).max(a)).max(0.0);
     let mut out = [0; BYTES];
-    for (i, px) in out.chunks_exact_mut(3).enumerate() {
+    for (i, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let x = x0 + (i % SIDE) as f32 * step;
         let y = y0 + (i / SIDE) as f32 * step;
         let mut sum = [0.0; 3];
@@ -84,6 +85,10 @@ fn icon(side: usize, src: &[u32]) -> Raw {
     })
 }
 
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
 struct Known {
     ids: Vec<String>,
     shape: Vec<f32>,
@@ -95,6 +100,8 @@ pub struct Match {
     /// Trade ids drawn with this picture. Different currencies may share one.
     pub ids: Vec<String>,
     pub score: f32,
+    /// Nothing else comes close.
+    pub sure: bool,
 }
 
 #[derive(Default)]
@@ -104,13 +111,15 @@ pub struct Book {
 
 impl Book {
     pub fn new(prints: impl IntoIterator<Item = (Vec<String>, Raw)>) -> Self {
-        let known = prints.into_iter().map(|(ids, raw)| Known {
-            ids,
-            shape: shape(&raw),
-        });
-        Self {
-            known: known.collect(),
+        let mut known: Vec<Known> = vec![];
+        for (ids, raw) in prints {
+            let shape = shape(&raw);
+            match known.iter_mut().find(|k| dot(&k.shape, &shape) > TWINS) {
+                Some(k) => k.ids.extend(ids),
+                None => known.push(Known { ids, shape }),
+            }
         }
+        Self { known }
     }
 
     /// Looks around the expected place: a special tab may be drawn a pixel or
@@ -118,7 +127,7 @@ impl Book {
     pub fn find(&self, p: &Picture, cx: f32, cy: f32, side: f32) -> Option<Match> {
         let look = |dx: f32, dy: f32| {
             let s = shape(&cell(p, cx + dx, cy + dy, side));
-            move |k: &Known| k.shape.iter().zip(&s).map(|(a, b)| a * b).sum::<f32>()
+            move |k: &Known| dot(&k.shape, &s)
         };
         let first = look(0.0, 0.0);
         let mut best: Vec<(f32, &Known)> = self.known.iter().map(|k| (first(k), k)).collect();
@@ -133,14 +142,12 @@ impl Book {
             }
         }
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let score = best.first().map(|b| b.0).filter(|s| *s >= ALIKE)?;
-        // Some items differ only in a tiny detail: name them all.
-        let close = best
-            .iter()
-            .filter(|(s, _)| (1.0 - s) < (1.0 - score).max(0.002) * APART);
-        let ids = close.flat_map(|(_, k)| k.ids.iter().cloned()).collect();
-
-        Some(Match { ids, score })
+        let [(score, top), (next, _)] = *best.first_chunk::<2>()?;
+        (score >= ALIKE).then(|| Match {
+            ids: top.ids.clone(),
+            score,
+            sure: (1.0 - next) > (1.0 - score) * 1.2,
+        })
     }
 
     pub fn is_empty(&self) -> bool {

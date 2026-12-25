@@ -4,21 +4,19 @@
 //! The currency tab has a fixed layout, so there only digits have to be
 //! recognised; the other tabs are in `tabs`.
 
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 
 /// Slot positions were measured at this window height; the UI scales with it.
 pub const BASE: f32 = 1080.0;
-const GW: usize = 8;
-const GH: usize = 12;
-/// Brightness from which a pixel can belong to a digit. Low values glue
-/// neighbours together, high ones break thin strokes, so all are tried.
-const WHITE: [u8; 4] = [112, 130, 150, 175];
-/// Similarity needed to accept a digit; real matches score 0.97 and more,
-/// the closest wrong digit stays around 0.7.
-const SURE: f32 = 0.85;
-const MAYBE: f32 = 0.6;
+/// Similarity from which something is taken for a digit, and from which there
+/// is no doubt; real digits mostly score 0.9 and more.
+const MAYBE: f32 = 0.7;
+const SURE: f32 = 0.76;
+/// How far behind the second best digit must be.
+const LEAD: f32 = 0.1;
+/// What follows the last digit looks too much like one more: the end of the
+/// number may have been missed. Icons behind it reach 0.59.
+const REST: f32 = 0.64;
 
 /// Centre of every slot and the trade id of the currency it holds.
 pub const SLOTS: [(i32, i32, &str); 37] = [
@@ -91,18 +89,22 @@ impl Picture {
             width,
             height,
             pixels: data
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect(),
         })
     }
 }
 
+/// One digit with a rim of its surroundings, in pixels of a 1440 px high
+/// window. All are cut at the same height, so they line up by themselves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Glyph {
     pub digit: u8,
+    /// Without the rim.
     pub w: u8,
-    pub h: u8,
     pub px: Vec<u8>,
 }
 
@@ -111,268 +113,263 @@ pub struct Number {
     pub count: u32,
     /// False when a digit looked unfamiliar and the user should check it.
     pub sure: bool,
+    /// How well it fits, to choose between several readings of one cell.
+    pub score: f32,
     /// Kept so that a corrected number can teach new digits.
-    pub glyphs: Vec<Glyph>,
+    strip: Strip,
+    /// Where the first digit was found.
+    start: (usize, usize),
 }
 
-/// A piece of the picture in its own pixels: resampling would blur away the
-/// thin strokes, so only the thresholds are scaled, never the image.
-struct Patch<'a> {
-    p: &'a Picture,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+/// The corner of a cell with the number, in half pixels of a 1440 px window.
+#[derive(Clone, Debug)]
+struct Strip {
+    px: Vec<f32>,
 }
 
-impl<'a> Patch<'a> {
-    /// Takes reference coordinates; `k` is the scale of the picture.
-    fn cut(p: &'a Picture, k: f32, x: i32, y: i32, w: i32, h: i32) -> Self {
-        let at = |v: i32| (v as f32 * k).round() as i32;
-        Self {
-            p,
-            x: at(x),
-            y: at(y),
-            w: at(w).max(1),
-            h: at(h).max(1),
-        }
-    }
+/// Half pixels in one step of a glyph.
+const FINE: usize = 2;
+const RIM: usize = 2;
+const TALL: usize = 20;
+/// Room for the first digit to be off, and for five digits after it.
+const LOOSE: usize = 2;
+const STRIP: (usize, usize) = (76 * FINE, (TALL + 2 * LOOSE) * FINE);
+/// Left edge of the first digit and top of all glyphs from the cell's centre.
+const FIRST: (f32, f32) = (-26.3, -31.0);
 
-    fn at(&self, x: i32, y: i32) -> [u8; 3] {
-        self.p.at(self.x + x, self.y + y)
-    }
-
-    /// The weakest channel: high only for white and grey.
-    fn white(&self, x: i32, y: i32) -> u8 {
-        self.at(x, y).into_iter().min().unwrap_or(0)
-    }
-
-    /// Mean whiteness of a box; a one-pixel box is bilinear sampling.
-    fn mean(&self, cx: f32, cy: f32, w: f32, h: f32) -> u8 {
-        let (x0, y0, x1, y1) = (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
-        let part = |i: i32, a: f32, b: f32| ((i as f32 + 1.0).min(b) - (i as f32).max(a)).max(0.0);
-        let mut sum = 0.0;
-        for y in y0.floor() as i32..y1.ceil() as i32 {
-            for x in x0.floor() as i32..x1.ceil() as i32 {
-                sum += part(x, x0, x1) * part(y, y0, y1) * f32::from(self.white(x, y));
-            }
-        }
-        (sum / (w * h) + 0.5) as u8
-    }
-
-    fn brightness(&self) -> u32 {
-        let all = (0..self.h).flat_map(|y| (0..self.w).map(move |x| (x, y)));
-        let sum: u32 = all
-            .map(|(x, y)| self.at(x, y).iter().map(|v| u32::from(*v)).sum::<u32>())
-            .sum();
-        sum / (self.w * self.h) as u32
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Blob {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    size: usize,
-}
-
-fn blobs(p: &Patch<'_>, white: u8) -> Vec<Blob> {
-    let mut on: BTreeSet<(i32, i32)> = (0..p.h)
-        .flat_map(|y| (0..p.w).map(move |x| (x, y)))
-        .filter(|&(x, y)| p.white(x, y) >= white)
-        .collect();
-    let mut out = vec![];
-    while let Some(first) = on.pop_first() {
-        let mut b = Blob {
-            x0: first.0,
-            y0: first.1,
-            x1: first.0 + 1,
-            y1: first.1 + 1,
-            size: 0,
-        };
-        let mut todo = vec![first];
-        while let Some((x, y)) = todo.pop() {
-            b.size += 1;
-            (b.x0, b.y0) = (b.x0.min(x), b.y0.min(y));
-            (b.x1, b.y1) = (b.x1.max(x + 1), b.y1.max(y + 1));
-            for d in 0..9 {
-                let q = (x + d % 3 - 1, y + d / 3 - 1);
-                if on.remove(&q) {
-                    todo.push(q);
+impl Strip {
+    fn cut(p: &Picture, cx: f32, cy: f32, k: f32) -> Self {
+        // A pixel of a glyph must be averaged over what it covers.
+        let pad = (LOOSE + RIM) as f32;
+        let (x0, y0) = (cx + (FIRST.0 - pad) * k, cy + (FIRST.1 - LOOSE as f32) * k);
+        let step = k / FINE as f32;
+        let half = (k / 2.0).max(0.5);
+        let part =
+            |i: i32, c: f32| ((i as f32 + 1.0).min(c + half) - (i as f32).max(c - half)).max(0.0);
+        let mut px = Vec::with_capacity(STRIP.0 * STRIP.1);
+        for j in 0..STRIP.1 {
+            let y = y0 + (j as f32 + FINE as f32 / 2.0) * step;
+            for i in 0..STRIP.0 {
+                let x = x0 + (i as f32 + FINE as f32 / 2.0) * step;
+                let mut sum = 0.0;
+                for sy in (y - half).floor() as i32..(y + half).ceil() as i32 {
+                    for sx in (x - half).floor() as i32..(x + half).ceil() as i32 {
+                        // The weakest channel: high only for white and grey.
+                        let white = p.at(sx, sy).into_iter().min().unwrap_or(0);
+                        sum += part(sx, x) * part(sy, y) * f32::from(white);
+                    }
                 }
+                px.push(sum / (4.0 * half * half));
             }
         }
-        out.push(b);
+        Self { px }
     }
-    out.sort_by_key(|b| b.x0);
-    out
-}
 
-fn glyph(p: &Patch<'_>, b: &Blob, k: f32) -> Glyph {
-    let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
-    let (cw, ch) = (w / GW as f32, h / GH as f32);
-    let mut px = Vec::with_capacity(GW * GH);
-    for j in 0..GH {
-        for i in 0..GW {
-            let x = b.x0 as f32 + (i as f32 + 0.5) * cw;
-            let y = b.y0 as f32 + (j as f32 + 0.5) * ch;
-            px.push(p.mean(x, y, cw.max(1.0), ch.max(1.0)));
+    fn at(&self, x: usize, y: usize) -> f32 {
+        if x < STRIP.0 && y < STRIP.1 {
+            self.px[y * STRIP.0 + x]
+        } else {
+            0.0
         }
     }
-    Glyph {
-        digit: 0,
-        w: (w / k).round() as u8,
-        h: (h / k).round() as u8,
-        px,
+}
+
+/// A glyph ready to be compared: its strokes and their dark outline.
+struct Known {
+    glyph: Glyph,
+    /// Place in half pixels and what is expected there.
+    dots: Vec<(usize, usize, f32)>,
+}
+
+/// Brightness from which a pixel of a glyph belongs to a stroke.
+const INK: u8 = 110;
+
+impl Known {
+    fn new(glyph: Glyph) -> Option<Self> {
+        let w = usize::from(glyph.w) + 2 * RIM;
+        if glyph.digit > 9 || glyph.px.len() != w * TALL {
+            return None;
+        }
+        let ink = |x: usize, y: usize| x < w && y < TALL && glyph.px[y * w + x] >= INK;
+        let near = |x: usize, y: usize| {
+            ink(x, y)
+                || ink(x + 1, y)
+                || ink(x, y + 1)
+                || (x > 0 && ink(x - 1, y))
+                || (y > 0 && ink(x, y - 1))
+        };
+        let all = (0..TALL).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let mut dots: Vec<(usize, usize, f32)> = all
+            .filter(|&(x, y)| near(x, y))
+            .map(|(x, y)| (x * FINE, y * FINE, f32::from(glyph.px[y * w + x])))
+            .collect();
+        let mean = dots.iter().map(|d| d.2).sum::<f32>() / dots.len() as f32;
+        dots.iter_mut().for_each(|d| d.2 -= mean);
+        let len = dots.iter().map(|d| d.2 * d.2).sum::<f32>().sqrt();
+        dots.iter_mut().for_each(|d| d.2 /= len);
+        (len > 1.0).then_some(Self { glyph, dots })
+    }
+
+    /// Correlation with the strip, `x` and `y` being the glyph's corner.
+    fn fits(&self, s: &Strip, x: usize, y: usize) -> f32 {
+        let (mut sum, mut squares, mut both) = (0.0, 0.0, 0.0);
+        for (dx, dy, want) in &self.dots {
+            let v = s.at(x + dx, y + dy);
+            sum += v;
+            squares += v * v;
+            both += v * want;
+        }
+        let spread = (squares - sum * sum / self.dots.len() as f32).max(0.0);
+        // Faint noise can have any shape: digits are white on black.
+        both / spread.sqrt().max(60.0)
     }
 }
 
-/// Correlation of two glyphs, lowered when their proportions differ.
-fn similarity(a: &Glyph, b: &Glyph) -> f32 {
-    let mean = |g: &Glyph| g.px.iter().map(|v| f32::from(*v)).sum::<f32>() / g.px.len() as f32;
-    let (ma, mb) = (mean(a), mean(b));
-    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
-    for (x, y) in a.px.iter().zip(&b.px) {
-        let (x, y) = (f32::from(*x) - ma, f32::from(*y) - mb);
-        ab += x * y;
-        aa += x * x;
-        bb += y * y;
-    }
-    let shape = f32::from(a.w.abs_diff(b.w).saturating_sub(1)) * 0.1
-        + f32::from(a.h.abs_diff(b.h).saturating_sub(1)) * 0.05;
-    ab / (aa * bb).sqrt().max(1.0) - shape
+/// A digit found in a strip.
+struct Hit {
+    digit: u8,
+    score: f32,
+    /// Advantage over the best other digit.
+    lead: f32,
+    x: usize,
+    w: usize,
 }
 
 pub struct Reader {
-    known: Vec<Glyph>,
+    known: Vec<Known>,
     learned: usize,
 }
 
 impl Reader {
     pub fn new(learned: Vec<Glyph>) -> Self {
-        let mut known: Vec<Glyph> =
+        let own: Vec<Glyph> =
             serde_json::from_str(include_str!("../assets/digits.json")).expect("bundled digits");
-        let n = learned.len();
-        known.extend(
-            learned
-                .into_iter()
-                .filter(|g| g.px.len() == GW * GH && g.digit < 10),
-        );
-        Self { known, learned: n }
+        let mut known: Vec<Known> = own.into_iter().filter_map(Known::new).collect();
+        let n = known.len();
+        // Glyphs learned by versions before 1.0 have another size.
+        known.extend(learned.into_iter().filter_map(Known::new));
+        let learned = known.len() - n;
+        Self { known, learned }
     }
 
-    pub fn learned(&self) -> &[Glyph] {
-        &self.known[self.known.len() - self.learned..]
+    pub fn learned(&self) -> Vec<&Glyph> {
+        let new = &self.known[self.known.len() - self.learned..];
+        new.iter().map(|k| &k.glyph).collect()
     }
 
-    fn classify(&self, g: &Glyph) -> (u8, f32) {
-        self.known
-            .iter()
-            .map(|k| (k.digit, similarity(g, k)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap_or((0, 0.0))
+    /// The most likely digit whose left edge is in the given range.
+    fn digit(&self, s: &Strip, xs: std::ops::RangeInclusive<usize>, y: usize) -> Hit {
+        let mut best = [(0.0f32, 0, 0); 10];
+        for k in &self.known {
+            for x in xs.clone() {
+                let score = k.fits(s, x, y);
+                let b = &mut best[usize::from(k.glyph.digit)];
+                if score > b.0 {
+                    *b = (score, x, usize::from(k.glyph.w) * FINE);
+                }
+            }
+        }
+        let better = |a: &usize, b: &usize| best[*a].0.total_cmp(&best[*b].0);
+        let top = (0..10).max_by(better).unwrap_or(0);
+        let next = (0..10).filter(|d| *d != top).map(|d| best[d].0);
+        let (score, x, w) = best[top];
+        Hit {
+            digit: top as u8,
+            score,
+            lead: score - next.fold(0.0, f32::max),
+            x,
+            w,
+        }
     }
 
     /// The number of a cell given by its centre in the picture. `k` is the
     /// scale of the digits against a 1080 px high window.
     pub fn number(&self, p: &Picture, cx: f32, cy: f32, k: f32) -> Option<Number> {
-        // Wide enough for five digits; origin 24 px up and left of the centre.
-        let patch = Patch {
-            p,
-            x: (cx - 24.0 * k).round() as i32,
-            y: (cy - 24.0 * k).round() as i32,
-            w: (40.0 * k).round() as i32,
-            h: (20.0 * k).round() as i32,
-        };
-        WHITE
-            .into_iter()
-            .filter_map(|w| self.number_at(&patch, k, w))
-            .max_by_key(|r| (r.sure, r.glyphs.len()))
-    }
-
-    fn number_at(&self, patch: &Patch<'_>, k: f32, white: u8) -> Option<Number> {
-        let gap = (2.0 * k).round() as i32;
-        let (mut count, mut sure) = (0u32, true);
-        let mut glyphs: Vec<Glyph> = vec![];
-        let mut end = 0;
-        for b in blobs(patch, white) {
-            let (w, h) = ((b.x1 - b.x0) as f32 / k, (b.y1 - b.y0) as f32 / k);
-            let near = if glyphs.is_empty() {
-                b.x0 as f32 <= 9.0 * k
-            } else {
-                b.x0 - end <= gap
-            };
-            if !near && !glyphs.is_empty() {
-                break;
-            }
-            // The thinnest digit, "1", is 9 px tall and covers 19 pixels.
-            if !near
-                || !(7.5..=13.5).contains(&h)
-                || w > 9.5
-                || (b.size as f32) < 14.0 * k * k
-                || b.y0 as f32 > 8.0 * k
-            {
-                continue;
-            }
-            let mut g = glyph(patch, &b, k);
-            let (digit, score) = self.classify(&g);
-            if score < MAYBE {
-                // Either an unknown digit or a bright piece of the icon. Next
-                // to a number it may be a lost digit: never trust the rest.
-                sure &= glyphs.is_empty();
-                if !outlined(patch, &b) {
-                    continue;
+        let strip = Strip::cut(p, cx, cy, k * BASE / 1440.0);
+        if strip.px.iter().all(|v| *v < f32::from(INK)) {
+            return None;
+        }
+        let first = |y: usize| self.digit(&strip, 0..=2 * LOOSE * FINE, y);
+        let rough = (0..=2 * LOOSE * FINE).step_by(2);
+        let (_, y) = rough
+            .map(|y| (first(y).score, y))
+            .filter(|(s, _)| *s >= MAYBE)
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        let mut best: Option<(f32, usize, Vec<Hit>, f32)> = None;
+        for y in y.saturating_sub(1)..=(y + 1).min(2 * LOOSE * FINE) {
+            let mut hits = vec![first(y)];
+            let mut rest = 0.0;
+            while let Some(h) = hits.last().filter(|_| hits.len() < 5) {
+                let from = h.x + h.w;
+                let h = self.digit(&strip, from..=from + 7, y);
+                if h.score < MAYBE {
+                    rest = h.score;
+                    break;
                 }
-                sure = false;
+                hits.push(h);
             }
-            sure &= score >= SURE;
-            g.digit = digit;
-            count = count * 10 + u32::from(digit);
-            end = b.x1;
-            glyphs.push(g);
-            if glyphs.len() == 5 {
-                break;
+            let sum = hits.iter().map(|h| h.score - 0.6).sum::<f32>();
+            if hits[0].score >= MAYBE && best.as_ref().is_none_or(|b| sum > b.0) {
+                best = Some((sum, y, hits, rest));
             }
         }
-        (!glyphs.is_empty()).then_some(Number {
-            count,
-            sure,
-            glyphs,
+        let (score, y, hits, rest) = best?;
+        Some(Number {
+            count: hits.iter().fold(0, |n, h| n * 10 + u32::from(h.digit)),
+            // No stack is numbered 07.
+            sure: hits[0].digit != 0
+                && rest < REST
+                && hits.iter().all(|h| h.score >= SURE && h.lead >= LEAD),
+            score,
+            start: (hits[0].x, y),
+            strip,
         })
     }
 
     /// The user corrected a number: remember digits we got wrong or barely
     /// recognised. Returns true if there is something new to save.
-    pub fn learn(&mut self, r: &Number, actual: u32) -> bool {
-        let digits: Vec<u8> = actual.to_string().bytes().map(|b| b - b'0').collect();
-        if digits.len() != r.glyphs.len() {
-            return false;
-        }
-        let mut new = false;
-        for (g, d) in r.glyphs.iter().zip(digits) {
-            let (seen, score) = self.classify(g);
-            if (seen != d || score < SURE) && self.learned < 60 {
-                self.known.push(Glyph {
-                    digit: d,
-                    ..g.clone()
-                });
-                self.learned += 1;
-                new = true;
+    pub fn learn(&mut self, n: &Number, actual: u32) -> bool {
+        let (mut x, y) = n.start;
+        let mut new: Vec<Glyph> = vec![];
+        for (i, d) in actual.to_string().bytes().map(|b| b - b'0').enumerate() {
+            let xs = if i == 0 {
+                x.saturating_sub(2)..=x + 2
+            } else {
+                x..=x + 7
+            };
+            let same = self.known.iter().filter(|k| k.glyph.digit == d);
+            let found = same
+                .flat_map(|k| {
+                    xs.clone()
+                        .map(move |x| (k.fits(&n.strip, x, y), x, k.glyph.w))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((score, at, w)) = found else {
+                return false;
+            };
+            if score < 0.4 {
+                // Nothing like this digit is there: a typing mistake.
+                return false;
             }
+            if score < 0.9 {
+                let wide = usize::from(w) + 2 * RIM;
+                let all = (0..TALL).flat_map(|j| (0..wide).map(move |i| (i, j)));
+                let px = all.map(|(i, j)| n.strip.at(at + i * FINE, y + j * FINE) as u8);
+                new.push(Glyph {
+                    digit: d,
+                    w,
+                    px: px.collect(),
+                });
+            }
+            x = at + usize::from(w) * FINE;
         }
-        new
+        let room = 60usize.saturating_sub(self.learned);
+        let before = self.known.len();
+        self.known
+            .extend(new.into_iter().filter_map(Known::new).take(room));
+        self.learned += self.known.len() - before;
+        self.known.len() > before
     }
-}
-
-/// Digits have a dark rim; highlights on an icon do not.
-fn outlined(p: &Patch<'_>, b: &Blob) -> bool {
-    let rim: Vec<u8> = (b.y0..b.y1)
-        .flat_map(|y| [(b.x0 - 1, y), (b.x1, y)])
-        .map(|(x, y)| p.white(x, y))
-        .collect();
-    rim.iter().filter(|v| **v < 60).count() * 4 >= rim.len() * 3
 }
 
 /// How far the tab may sit from where it is expected.
@@ -380,7 +377,13 @@ const SLACK: i32 = 6;
 
 /// Brightness of a slot's four frame lines above the dark area inside it.
 fn frame(p: &Picture, k: f32, x: i32, y: i32) -> [i32; 4] {
-    let light = |x, y, w, h| Patch::cut(p, k, x, y, w, h).brightness() as i32;
+    let light = |x: i32, y: i32, w: i32, h: i32| {
+        let at = |v: i32| (v as f32 * k).round() as i32;
+        let (w, h) = (at(w).max(1), at(h).max(1));
+        let all = (0..h).flat_map(|j| (0..w).map(move |i| (at(x) + i, at(y) + j)));
+        let sum: i32 = all.flat_map(|(x, y)| p.at(x, y)).map(i32::from).sum();
+        sum / (w * h)
+    };
     let inside = light(x - 26, y - 25, 3, 3);
     [
         light(x - 29, y - 18, 2, 36),
@@ -417,77 +420,67 @@ pub fn locate(p: &Picture, down: i32) -> Option<(i32, i32)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    /// Inverse of `glyph`: bilinear, or thin strokes would fall apart.
-    fn sample(g: &Glyph, x: i32, y: i32) -> u8 {
-        let pos = |v: i32, n: usize, size: u8| {
-            let f = (v as f32 + 0.5) * n as f32 / f32::from(size) - 0.5;
-            let f = f.clamp(0.0, n as f32 - 1.0);
-            (f as usize, (f as usize + 1).min(n - 1), f.fract())
-        };
-        let ((x0, x1, u), (y0, y1, v)) = (pos(x, GW, g.w), pos(y, GH, g.h));
-        let at = |x: usize, y: usize| f32::from(g.px[y * GW + x]);
-        let top = at(x0, y0) * (1.0 - u) + at(x1, y0) * u;
-        let low = at(x0, y1) * (1.0 - u) + at(x1, y1) * u;
-        (top * (1.0 - v) + low * v) as u8
+    /// Writes a number into the cell with this centre.
+    pub fn write(p: &mut Picture, cx: f32, cy: f32, n: u32) {
+        let k = p.height as f32 / 1440.0;
+        let r = Reader::new(vec![]);
+        let mut left = cx + FIRST.0 * k;
+        for d in n.to_string().bytes().map(|b| b - b'0') {
+            let g = &r.known.iter().find(|g| g.glyph.digit == d).unwrap().glyph;
+            let wide = usize::from(g.w) + 2 * RIM;
+            let (x0, y0) = (left - RIM as f32 * k, cy + FIRST.1 * k);
+            for y in y0.round() as i32..(y0 + TALL as f32 * k) as i32 {
+                for x in x0.round() as i32..(x0 + wide as f32 * k) as i32 {
+                    // Bilinear, or thin strokes would fall apart.
+                    let pos = |v: i32, from: f32, n: usize| {
+                        let f = ((v as f32 + 0.5 - from) / k - 0.5).clamp(0.0, n as f32 - 1.0);
+                        (f as usize, (f as usize + 1).min(n - 1), f.fract())
+                    };
+                    let ((a, b, u), (c, d, v)) = (pos(x, x0, wide), pos(y, y0, TALL));
+                    let at = |x: usize, y: usize| f32::from(g.px[y * wide + x]);
+                    let top = at(a, c) * (1.0 - u) + at(b, c) * u;
+                    let low = at(a, d) * (1.0 - u) + at(b, d) * u;
+                    let v = (top * (1.0 - v) + low * v) as u8;
+                    let i = y as usize * p.width + x as usize;
+                    // The rim must not wipe out the digit before.
+                    let v = v.max(p.pixels[i].to_be_bytes()[1]);
+                    p.pixels[i] = u32::from_be_bytes([255, v, v, v.max(40)]);
+                }
+            }
+            left += (f32::from(g.w) + 1.0) * k;
+        }
     }
 
     /// Paints a tab with the bundled glyphs at the given window height.
     fn tab(height: usize, counts: &[(usize, u32)]) -> Picture {
         let k = height as f32 / BASE;
-        let r = Reader::new(vec![]);
-        let (w, h) = (670, BASE as usize);
-        let mut base = vec![[14u8, 12, 10]; w * h];
-        let mut set = |x: i32, y: i32, c: [u8; 3]| base[y as usize * w + x as usize] = c;
+        let mut p = Picture {
+            width: (670.0 * k) as usize,
+            height,
+            pixels: vec![0xff0e_0c0a; (670.0 * k) as usize * height],
+        };
+        let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, c: u32| {
+            let at = |v: i32| (v as f32 * k).round() as usize;
+            for y in at(y0)..at(y1) {
+                for x in at(x0)..at(x1) {
+                    p.pixels[y * p.width + x] = c;
+                }
+            }
+        };
         for (i, &(cx, cy, _)) in SLOTS.iter().enumerate() {
-            for d in -29..=28 {
-                for (x, y) in [
-                    (cx - 29, cy + d),
-                    (cx - 28, cy + d),
-                    (cx + 28, cy + d),
-                    (cx + d, cy - 29),
-                    (cx + d, cy - 28),
-                    (cx + d, cy + 28),
-                ] {
-                    set(x, y, [86, 76, 58]);
-                }
-            }
-            let Some((_, n)) = counts.iter().find(|(s, _)| *s == i) else {
-                continue;
-            };
-            for y in -27..27 {
-                for x in -27..27 {
-                    set(cx + x, cy + y, [0, 0, 40]);
-                }
-            }
-            let mut x = cx - 20;
-            for b in n.to_string().bytes() {
-                let g = r.known.iter().find(|g| g.digit == b - b'0').unwrap();
-                for gy in 0..i32::from(g.h) {
-                    for gx in 0..i32::from(g.w) {
-                        let v = sample(g, gx, gy);
-                        set(x + gx, cy - 20 + gy, [v, v, v.max(40)]);
-                    }
-                }
-                x += i32::from(g.w) + 1;
-            }
+            fill(cx - 29, cy - 29, cx + 29, cy + 29, 0xff56_4c3a);
+            let full = counts.iter().any(|(s, _)| *s == i);
+            let inside = if full { 0xff00_0028 } else { 0xff0e_0c0a };
+            fill(cx - 27, cy - 27, cx + 28, cy + 28, inside);
         }
-        let (pw, ph) = ((w as f32 * k) as usize, height);
-        let pixels = (0..ph)
-            .flat_map(|y| (0..pw).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let at = |v: usize, max: usize| (((v as f32 + 0.5) / k) as usize).min(max - 1);
-                let [r, g, b] = base[at(y, h) * w + at(x, w)];
-                u32::from_be_bytes([255, r, g, b])
-            })
-            .collect();
-        Picture {
-            width: pw,
-            height: ph,
-            pixels,
+        for (i, n) in counts {
+            let (cx, cy, _) = SLOTS[*i];
+            write(&mut p, cx as f32 * k, cy as f32 * k, *n);
         }
+        p
     }
 
     /// Every filled slot of the currency tab.
@@ -525,7 +518,7 @@ mod tests {
     #[test]
     fn learns_from_a_correction() {
         let mut r = Reader::new(vec![]);
-        r.known.retain(|g| g.digit != 6);
+        r.known.retain(|g| g.glyph.digit != 6 || g.glyph.w > 9);
         let pic = tab(1080, &[(0, 6)]);
         let first = read(&r, &pic).unwrap();
         assert!(first.is_empty() || !first[0].1.sure || first[0].1.count != 6);
