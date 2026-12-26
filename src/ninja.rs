@@ -28,6 +28,14 @@ const TYPES: [&str; 14] = [
     "Forgemarks",
 ];
 
+/// Ten of the first turn into one of the second.
+const SHARDS: [(&str, &str); 4] = [
+    ("transmutation-shard", "transmute"),
+    ("chance-shard", "chance"),
+    ("regal-shard", "regal"),
+    ("artificers-shard", "artificers"),
+];
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Rates {
     pub league: String,
@@ -133,10 +141,22 @@ impl Rates {
                 Err(e) => problem = Some(format!("Непонятный ответ poe.ninja: {e}")),
             }
         }
+        out.cap_shards();
         if out.divine.contains_key("chaos") && out.exalted_per_divine > 0.0 {
             Ok(out)
         } else {
             Err(problem.unwrap_or_else(|| "poe.ninja пока не знает цен этой лиги".into()))
+        }
+    }
+
+    /// Hardly anyone trades shards, so their rates are off by several times.
+    fn cap_shards(&mut self) {
+        for (shard, orb) in SHARDS {
+            if let Some(orb) = self.divine.get(orb).copied()
+                && let Some(v) = self.divine.get_mut(shard)
+            {
+                *v = v.min(orb / 10.0);
+            }
         }
     }
 
@@ -176,5 +196,25 @@ mod tests {
         assert!((r.exalted("chaos").unwrap() - 12.757).abs() < 0.01);
         assert!((r.exalted("divine").unwrap() - 314.76).abs() < 0.01);
         assert_eq!(r.exalted("x"), None);
+    }
+
+    #[test]
+    fn a_shard_costs_no_more_than_a_tenth_of_its_orb() {
+        let of = |v: &[(&str, f64)]| Rates {
+            divine: v.iter().map(|(i, p)| ((*i).to_owned(), *p)).collect(),
+            ..Rates::default()
+        };
+        let mut r = of(&[
+            ("transmute", 0.001),
+            ("transmutation-shard", 0.005),
+            ("chance", 0.05),
+            ("chance-shard", 0.004),
+            ("regal-shard", 0.002),
+        ]);
+        r.cap_shards();
+        assert_eq!(r.divine["transmutation-shard"], 0.0001);
+        // Cheaper than that is fine, and without the orb nothing is known.
+        assert_eq!(r.divine["chance-shard"], 0.004);
+        assert_eq!(r.divine["regal-shard"], 0.002);
     }
 }
