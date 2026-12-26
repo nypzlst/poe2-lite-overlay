@@ -2,6 +2,7 @@ pub mod app;
 pub mod config;
 pub mod deals;
 pub mod guide;
+pub mod history;
 pub mod http;
 pub mod icons;
 pub mod item;

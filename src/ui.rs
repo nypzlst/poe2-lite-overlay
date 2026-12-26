@@ -15,6 +15,7 @@ use crate::app::{Action, App, Check, Look, Tab, Update};
 use crate::config::Slot;
 use crate::deals::{Deal, Step};
 use crate::guide::{Block, File, Place, State};
+use crate::history::Past;
 use crate::icons::Icons;
 use crate::item::{Item, Rarity};
 use crate::killers::Stone;
@@ -176,21 +177,21 @@ fn in_unit(n: f64, id: &str) -> String {
     let n = num(n);
     let word = match id {
         "divine" => "бож.",
-        "chaos" => chaoses(&n),
+        "chaos" => plural(&n, ["хаос", "хаоса", "хаосов"]),
         _ => "возв.",
     };
     format!("{n} {word}")
 }
 
 /// 1 хаос, 3 хаоса, 18,5 хаоса, 20 хаосов.
-fn chaoses(n: &str) -> &'static str {
+fn plural(n: &str, [one, few, many]: [&'static str; 3]) -> &'static str {
     let digits: Vec<char> = n.chars().filter(char::is_ascii_digit).collect();
     match digits.as_slice() {
-        _ if n.contains(',') => "хаоса",
-        [.., '1', _] => "хаосов",
-        [.., '1'] => "хаос",
-        [.., '2'..='4'] => "хаоса",
-        _ => "хаосов",
+        _ if n.contains(',') => few,
+        [.., '1', _] => many,
+        [.., '1'] => one,
+        [.., '2'..='4'] => few,
+        _ => many,
     }
 }
 
@@ -1264,21 +1265,30 @@ fn moment(unix: u64) -> String {
     if t / 86_400 == now / 86_400 {
         return time;
     }
-    let (month, day) = month_day(t / 86_400);
-    format!("{day}.{month:02} {time}")
+    format!("{} {time}", day_of(t))
 }
 
-/// Of a day counted from 1970-01-01.
-fn month_day(days: u64) -> (u64, u64) {
+/// Year, month and day, counted in days from 1970-01-01.
+fn date(days: u64) -> (u64, u64, u64) {
     // Years that begin in March have their odd day at the end.
-    let of_era = (days + 719_468) % 146_097;
+    let days = days + 719_468;
+    let (era, of_era) = (days / 146_097, days % 146_097);
     let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
     let of_year = of_era - (365 * year + year / 4 - year / 100);
     let m = (5 * of_year + 2) / 153;
-    (
-        if m < 10 { m + 3 } else { m - 9 },
-        of_year - (153 * m + 2) / 5 + 1,
-    )
+    let (month, next) = if m < 10 { (m + 3, 0) } else { (m - 9, 1) };
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    (era * 400 + year + next, month, day)
+}
+
+/// `25.12`, and `25.12.25` if that was not this year.
+fn day_of(local_time: u64) -> String {
+    let (year, month, day) = date(local_time / 86_400);
+    if year == date(local(trade::now()) / 86_400).0 {
+        format!("{day}.{month:02}")
+    } else {
+        format!("{day}.{month:02}.{:02}", year % 100)
+    }
 }
 
 fn sparkline(ui: &mut Ui, days: &[crate::stash::Day]) {
@@ -2220,6 +2230,15 @@ fn span(s: u64) -> String {
     }
 }
 
+/// `58 мин`, `4 ч`, `1 ч 12 мин`.
+fn roughly(s: u64) -> String {
+    match (s / 3600, s % 3600 / 60) {
+        (0, m) => format!("{m} мин"),
+        (h, 0) => format!("{h} ч"),
+        (h, m) => format!("{h} ч {m} мин"),
+    }
+}
+
 fn clock(local: u64) -> String {
     format!("{}:{:02}", local / 3600 % 24, local / 60 % 60)
 }
@@ -2266,14 +2285,91 @@ fn session(ui: &mut Ui, app: &mut App) {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Начать заново").clicked() {
-                    app.session.start_over();
-                    app.save_session();
+                    app.start_over();
                 }
                 if let Some(s) = &stats {
                     ui.label(small(format!("Сессия с {}", clock(s.start))));
                 }
             });
+            past_sessions(ui, app);
         });
+}
+
+fn past_sessions(ui: &mut Ui, app: &App) {
+    const SHOW: usize = 7;
+    let now = app.session.start();
+    let past = app.history.sessions.iter().rev();
+    let past: Vec<&Past> = past.filter(|p| p.start != now).collect();
+    if past.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    section(ui, "Прошлые сессии", None);
+    let id = ui.id().with("all sessions");
+    let mut all = ui.data(|d| d.get_temp(id).unwrap_or(false));
+    let shown = if all { past.len() } else { SHOW };
+    for p in past.iter().take(shown) {
+        past_session(ui, app, p);
+    }
+    if past.len() > SHOW {
+        let t = if all {
+            "Свернуть".to_owned()
+        } else {
+            format!("Показать все: {}", past.len())
+        };
+        if ui.button(RichText::new(t).size(13.0)).clicked() {
+            all = !all;
+            ui.data_mut(|d| d.insert_temp(id, all));
+        }
+    }
+}
+
+fn past_session(ui: &mut Ui, app: &App, p: &Past) {
+    // With the rates of that day.
+    let sum = p.earned.as_ref().map(|e| {
+        let (ex, r) = (e.exalted, e.rates());
+        (ex, signed(ex, &r, app.cfg.unit.for_total(ex, &r)))
+    });
+    let mut more = vec![];
+    if p.maps > 0 {
+        more.push(format!("В картах {}", roughly(p.in_maps)));
+    }
+    if p.deaths > 0 {
+        more.push(format!("Смертей: {}", p.deaths));
+    }
+    match &p.earned {
+        Some(e) => {
+            let r = e.rates();
+            more.extend(Some(also(
+                e.exalted,
+                &r,
+                app.cfg.unit.for_total(e.exalted, &r),
+            )));
+        }
+        None => more.push("Валюту в эту сессию не считали".into()),
+    }
+    more.retain(|t| !t.is_empty());
+    let r = ui.scope(|ui| {
+        row(ui, 20.0, rtl(), |ui| {
+            let t = match &sum {
+                Some((ex, t)) if *ex < 0.0 => RichText::new(t).color(BAD),
+                Some((_, t)) => RichText::new(t).color(GOLD),
+                None => RichText::new("—").color(DIM),
+            };
+            cell(ui, 104.0, t.size(13.0));
+            let n = p.maps.to_string();
+            let maps = format!("{n} {}", plural(&n, ["карта", "карты", "карт"]));
+            cell(ui, 64.0, small(maps));
+            cell(ui, 92.0, RichText::new(roughly(p.played)).size(13.0));
+            ui.with_layout(ltr(), |ui| {
+                let t = format!("{} в {}", day_of(p.start), clock(p.start));
+                ui.add(Label::new(small(t)).truncate());
+            });
+        });
+    });
+    if !more.is_empty() {
+        r.response.on_hover_text(more.join("\n"));
+    }
 }
 
 fn income(ui: &mut Ui, app: &App) {
@@ -2707,10 +2803,16 @@ mod tests {
 
     #[test]
     fn dates_are_right() {
-        assert_eq!(month_day(0), (1, 1));
-        assert_eq!(month_day(19_782), (2, 29)); // 2024
-        assert_eq!(month_day(20_813), (12, 26)); // 2026
-        assert_eq!(month_day(20_819), (1, 1));
+        assert_eq!(date(0), (1970, 1, 1));
+        assert_eq!(date(19_782), (2024, 2, 29));
+        assert_eq!(date(20_423), (2025, 12, 1));
+        assert_eq!(date(20_813), (2026, 12, 26));
+        assert_eq!(date(20_819), (2027, 1, 1));
+        assert_eq!(date(20_878), (2027, 3, 1));
+        assert_eq!(
+            [0, 3480, 14_400, 4320].map(roughly).join(", "),
+            "0 мин, 58 мин, 4 ч, 1 ч 12 мин"
+        );
     }
 
     #[test]

@@ -99,12 +99,13 @@ fn bring(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn own(name: &str) -> bool {
-    const OWN: [&str; 6] = [
+    const OWN: [&str; 7] = [
         CONFIG,
         "digits.json",
         "guides.json",
         "maps.json",
         "session.json",
+        "sessions.json",
         "worn.json",
     ];
     // Every league has its own stash.

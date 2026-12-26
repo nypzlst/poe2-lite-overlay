@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::config::{Config, Slot};
 use crate::deals::{Deals, Step};
 use crate::guide::{self, Changes, Shelf, State};
+use crate::history::{Earned, History};
 use crate::http::Client;
 use crate::icons::{Icons, Loaded};
 use crate::item::{self, Item};
@@ -144,6 +145,7 @@ pub struct App {
     pub note: Option<String>,
     pub stash: Stash,
     pub session: Session,
+    pub history: History,
     pub deals: Deals,
     /// Only the trade requests are on the screen, without the panel.
     pub small: bool,
@@ -226,6 +228,7 @@ impl App {
             small: false,
             nap: Nap::default(),
             diary: store::load("maps.json").unwrap_or_default(),
+            history: store::load("sessions.json").unwrap_or_default(),
             guide: Shelf::load(),
             wardrobe: Wardrobe::load(),
             changes: None,
@@ -706,9 +709,11 @@ impl App {
         if self.cfg.read_log
             && !self.cfg.game_dir.is_empty()
             && self.session.refresh(&self.cfg.game_dir)
-            && self.diary.follow(self.session.map_runs())
         {
-            self.save_diary();
+            if self.diary.follow(self.session.map_runs()) {
+                self.save_diary();
+            }
+            self.follow_history();
         }
     }
 
@@ -864,6 +869,23 @@ impl App {
         });
     }
 
+    /// Writes down how the session is going, for the list of past ones.
+    fn follow_history(&mut self) {
+        let all = self.session.sessions(self.history.starts());
+        let income = self.session.income(&self.stash.tabs, &self.rates);
+        let earned = income.and_then(|i| Earned::new(i.exalted, &self.rates));
+        if self.history.follow(&all, self.session.start(), earned) {
+            let _ = store::save("sessions.json", &self.history);
+        }
+    }
+
+    pub fn start_over(&mut self) {
+        self.follow_history();
+        self.session.start_over();
+        self.save_session();
+        self.follow_history();
+    }
+
     pub fn save_diary(&self) {
         let _ = store::save("maps.json", &self.diary);
     }
@@ -880,6 +902,7 @@ impl App {
         self.stash.league.clone_from(&self.cfg.league);
         self.stash.note(&(self.today)(), &self.rates);
         let _ = store::save("stash.json", &self.stash);
+        self.follow_history();
     }
 }
 

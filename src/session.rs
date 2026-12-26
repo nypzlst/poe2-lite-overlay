@@ -21,7 +21,7 @@ use crate::stash::{Counted, Shot};
 use crate::trade::{self, seconds};
 
 /// A restart after a crash continues the session, a longer break ends it.
-const BREAK: u64 = 30 * 60;
+pub const BREAK: u64 = 30 * 60;
 /// Enough for dozens of hours of play; the file itself never stops growing.
 const TAIL: u64 = 8 * 1024 * 1024;
 /// Shorter visits are misclicks and boss doors, not map runs.
@@ -67,6 +67,10 @@ struct Death {
 #[derive(Default)]
 struct Log {
     start: Option<u64>,
+    /// The log was read from the beginning of the current session.
+    whole: bool,
+    /// Beginning and end of the sessions before that are there as a whole.
+    earlier: Vec<(u64, u64)>,
     /// When the session before this one was over.
     before: Option<u64>,
     /// Timestamp of the latest line, parsed only when needed.
@@ -117,12 +121,14 @@ impl Log {
         let (now, last) = (seconds(stamp), seconds(&self.last));
         self.leave(last);
         self.closed = false;
-        if let (Some(now), Some(last)) = (now, last)
-            && now.saturating_sub(last) > BREAK
-        {
-            self.start = Some(now);
-            self.before = Some(last);
+        let Some(now) = now else { return };
+        if last.is_some_and(|last| now.saturating_sub(last) <= BREAK) {
+            return;
         }
+        if let (Some(start), Some(last), true) = (self.start, last, self.whole) {
+            self.earlier.push((start, last));
+        }
+        (self.start, self.before, self.whole) = (Some(now), last, true);
     }
 
     fn leave(&mut self, at: Option<u64>) {
@@ -247,7 +253,33 @@ impl Log {
 
     fn stats(&self, since: u64, now: u64) -> Option<Stats> {
         let start = self.start?.max(since);
-        let end = self.end(now).max(start);
+        Some(self.between(start, self.end(now).max(start), now))
+    }
+
+    /// Every session that is in the log as a whole, the current one last. The
+    /// player may have split them by starting over at some of `cuts`.
+    fn sessions(&self, cuts: &[u64], now: u64) -> Vec<Stats> {
+        let current = self.start.map(|s| (s, self.end(now).max(s), self.whole));
+        let earlier = self.earlier.iter().map(|(from, to)| (*from, *to, true));
+        let mut out = vec![];
+        for (start, end, whole) in earlier.chain(current) {
+            let inside = |c: &u64| start < *c && *c < end;
+            let mut at: Vec<u64> = cuts.iter().copied().filter(inside).collect();
+            at.sort_unstable();
+            at.dedup();
+            at.push(end);
+            let (mut from, mut known) = (start, whole);
+            for to in at {
+                if known {
+                    out.push(self.between(from, to, now));
+                }
+                (from, known) = (to, true);
+            }
+        }
+        out
+    }
+
+    fn between(&self, start: u64, end: u64, now: u64) -> Stats {
         let mut s = Stats {
             start,
             total: end - start,
@@ -255,7 +287,7 @@ impl Log {
         };
         let mut seeds: Vec<(&str, &str)> = vec![];
         for v in &self.visits {
-            let (from, to) = (v.from.max(start), v.to.unwrap_or(end));
+            let (from, to) = (v.from.max(start), v.to.unwrap_or(end).min(end));
             if to <= from {
                 continue;
             }
@@ -284,7 +316,7 @@ impl Log {
                 }
             }
         }
-        for (_, v) in self.my_deaths().filter(|d| d.0 >= start) {
+        for (_, v) in self.my_deaths().filter(|d| (start..=end).contains(&d.0)) {
             s.deaths += 1;
             let key = v.map(|v| (v.id.as_str(), v.seed.as_str()));
             if let Some(i) = seeds.iter().position(|k| Some(*k) == key) {
@@ -295,7 +327,7 @@ impl Log {
         for (t, name, level) in self
             .levels
             .iter()
-            .filter(|(t, n, _)| *t >= start && self.mine(n))
+            .filter(|(t, n, _)| (start..=end).contains(t) && self.mine(n))
         {
             match s.levels.iter_mut().find(|l| l.name == *name) {
                 Some(l) => (l.to, l.at) = (*level, *t),
@@ -307,7 +339,7 @@ impl Log {
                 }),
             }
         }
-        Some(s)
+        s
     }
 }
 
@@ -513,6 +545,12 @@ impl Session {
         self.log.stats(self.since, local_now())
     }
 
+    /// All sessions the log still knows, see `Log::sessions`.
+    pub fn sessions(&self, mut cuts: Vec<u64>) -> Vec<Stats> {
+        cuts.push(self.since);
+        self.log.sessions(&cuts, local_now())
+    }
+
     pub fn upgraded(mut self) -> Self {
         self.bases.extend(self.base.take().map(|b| (1, b)));
         if self.began == 0 {
@@ -521,7 +559,7 @@ impl Session {
         self
     }
 
-    fn start(&self) -> u64 {
+    pub fn start(&self) -> u64 {
         self.log.start.unwrap_or(0).max(self.since)
     }
 
@@ -571,6 +609,10 @@ impl Session {
     /// Every tab is compared with itself: one that was counted for the first
     /// time is not an income.
     pub fn income(&self, tabs: &[Counted], rates: &Rates) -> Option<Income> {
+        if local(self.began) < self.start() {
+            // Of the session before: nothing has been counted in this one.
+            return None;
+        }
         let mut sum: Option<(Shot, Shot)> = None;
         let mut latest = 0;
         for t in tabs {
@@ -820,6 +862,41 @@ mod tests {
     }
 
     #[test]
+    fn earlier_sessions_are_found_in_the_log() {
+        let all = |l: &Log, cuts: &[u64], now: u64| -> Vec<_> {
+            let s = l.sessions(cuts, now);
+            let one = |s: &Stats| (s.start, s.total, s.runs.len(), s.deaths);
+            s.iter().map(one).collect()
+        };
+        let mut l = log(EVENING);
+        // How long the one of the day before was nobody knows: its beginning
+        // is not in the log.
+        let first = (at("08:00:00"), 1340, 2, 1);
+        assert_eq!(all(&l, &[], at("08:22:20")), [first]);
+        for s in [
+            "2026/12/25 08:21:30 1 a [INFO Client 1] Closing game gracefully",
+            // Back in time for the same session, and then out for lunch.
+            "2026/12/25 08:40:00 ***** LOG FILE OPENING *****",
+            "2026/12/25 08:50:00 1 a [INFO Client 1] Closing game gracefully",
+            "2026/12/25 14:00:00 ***** LOG FILE OPENING *****",
+            r#"2026/12/25 14:01:00 1 a [DEBUG Client 2] Generating level 75 area "MapMesa" with seed 8"#,
+        ] {
+            l.line(s);
+        }
+        let first = (at("08:00:00"), 50 * 60, 2, 1);
+        let second = (at("14:00:00"), 600, 1, 0);
+        assert_eq!(all(&l, &[], at("14:10:00")), [first, second]);
+        // The player started over between the two maps.
+        let cut = at("08:17:30");
+        let parts = [
+            (at("08:00:00"), 17 * 60 + 30, 1, 1),
+            (cut, 32 * 60 + 30, 1, 0),
+            second,
+        ];
+        assert_eq!(all(&l, &[cut, first.0, cut], at("14:10:00")), parts);
+    }
+
+    #[test]
     fn the_first_count_of_a_session_is_compared_with_the_last_one() {
         let rates = Rates {
             exalted_per_divine: 350.0,
@@ -860,8 +937,9 @@ mod tests {
         s.counted(2, &other.shot(), Some(tab(2, now - 60, &[]).shot()));
         let i = s.income(&[later, other], &rates).unwrap();
         assert_eq!((i.exalted, i.since), (72.0, Some((old.time, now - 60))));
-        // A new session starts from there.
+        // A new session starts from there, and has nothing until the count.
         s.log.start = Some(local(now + 5 * hour));
+        assert_eq!(s.income(std::slice::from_ref(&new), &rates), None);
         let last = tab(1, now + 6 * hour, &[("chaos", 22), ("exalted", 34)]);
         s.counted(1, &last.shot(), Some(new.shot()));
         assert_eq!(s.income(&[last], &rates).unwrap().exalted, 28.0);

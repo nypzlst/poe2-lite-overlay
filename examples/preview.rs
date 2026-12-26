@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2};
 use poe2_lite_overlay::app::{Action, App, Look, Tab, Update};
 use poe2_lite_overlay::guide::{Folders, Shelf};
+use poe2_lite_overlay::history::{Earned, Past};
 use poe2_lite_overlay::item;
 use poe2_lite_overlay::killers::{Diary, Stone};
 use poe2_lite_overlay::lang::Lang;
@@ -579,8 +580,9 @@ fn session(s: &mut Shot, app: &mut App) {
     std::fs::create_dir_all(format!("{game}/logs")).unwrap();
     std::fs::write(format!("{game}/logs/Client.txt"), LOG).unwrap();
     app.cfg.game_dir = game;
-    let first = app.stash.tabs.iter().map(|t| (t.id, t.shot()));
-    app.session.bases = first.collect();
+    for t in &app.stash.tabs {
+        app.session.counted(t.id, &t.shot(), None);
+    }
     s.save(app, "5b-session-first");
     for (_, b) in &mut app.session.bases {
         b.time -= 72 * 60;
@@ -598,6 +600,31 @@ fn session(s: &mut Shot, app: &mut App) {
     }
     app.session.bases[0].1.time += 5000;
     s.save(app, "5c2-session-since");
+    let start = app.session.start();
+    let rates = &app.rates;
+    let old = |(i, played, maps, deaths, ex): (u64, u64, usize, usize, Option<f64>)| Past {
+        start: start - i * 86_400 - i * 1234,
+        played: played * 60,
+        maps,
+        in_maps: maps as u64 * 290,
+        deaths,
+        earned: ex.and_then(|ex| Earned::new(ex, rates)),
+    };
+    let some = [
+        (9, 45, 4, 1, None),
+        (7, 190, 21, 2, Some(812.0)),
+        (6, 95, 11, 0, Some(64.0)),
+        (5, 12, 1, 0, None),
+        (4, 130, 14, 6, Some(-71.0)),
+        (3, 77, 9, 3, Some(9.0)),
+        (2, 240, 32, 4, Some(420.0)),
+        (1, 58, 5, 1, Some(151.0)),
+    ];
+    app.history.sessions = some.into_iter().map(old).collect();
+    // The list is below the fold.
+    app.cfg.deals_asked = true;
+    app.stash.tabs.iter_mut().for_each(|t| t.time = 0);
+    s.save(app, "5c3-session-history");
     if let Ok(dir) = std::env::var("GAME_DIR") {
         app.cfg.game_dir = dir;
         // The log is read at most once in five seconds.
