@@ -593,6 +593,10 @@ fn session(s: &mut Shot, app: &mut App) {
         }
     }
     s.save(app, "5c-session");
+    for (_, b) in &mut app.session.bases {
+        b.time -= 40 * 86_400;
+    }
+    s.save(app, "5c2-session-since");
     if let Ok(dir) = std::env::var("GAME_DIR") {
         app.cfg.game_dir = dir;
         // The log is read at most once in five seconds.

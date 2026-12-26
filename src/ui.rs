@@ -2525,13 +2525,13 @@ fn settings(ui: &mut Ui, app: &mut App) {
             ui.label("возв.");
         });
         ui.horizontal(|ui| {
-            ui.label("Суммы в");
+            ui.label("Суммы");
             for u in Unit::ALL {
                 let t = match u {
-                    Unit::Auto => "чём удобнее",
-                    Unit::Exalted => "возвышениях",
-                    Unit::Chaos => "хаосах",
-                    Unit::Divine => "божественных",
+                    Unit::Auto => "как удобнее",
+                    Unit::Exalted => "в возв.",
+                    Unit::Chaos => "в хаосах",
+                    Unit::Divine => "в бож.",
                 };
                 if ui.selectable_label(app.cfg.unit == u, t).clicked() {
                     app.cfg.unit = u;
