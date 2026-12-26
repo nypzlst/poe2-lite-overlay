@@ -1613,33 +1613,12 @@ fn set_autostart(on: bool) {
     }
 }
 
-/// A small gold orb, drawn here so no icon file has to be shipped.
+/// The icon `build.rs` has put into the exe, in the size of the tray.
 fn icon() -> HICON {
-    const N: i32 = 32;
-    let mut color = Surface::new(N, N);
-    for (i, p) in color.pixels().iter_mut().enumerate() {
-        let (x, y) = ((i as i32 % N) as f32 - 15.5, (i as i32 / N) as f32 - 15.5);
-        let d = x.hypot(y);
-        let a = (15.5 - d).clamp(0.0, 1.0);
-        let ring = 1.0 - ((d - 12.5).abs() / 2.5).min(1.0);
-        let shine = (1.0 - (x + 4.0).hypot(y + 5.0) / 11.0).max(0.0);
-        let level = (0.25 + 0.6 * ring + 0.7 * shine).min(1.0);
-        let c = |v: f32| (v * level * a) as u32;
-        *p = ((a * 255.0) as u32) << 24 | c(236.0) << 16 | c(192.0) << 8 | c(112.0);
-    }
+    const FIRST: *const u16 = 1 as _;
     unsafe {
-        let zero = [0u8; (N * N / 8) as usize];
-        let mask = CreateBitmap(N, N, 1, 1, zero.as_ptr().cast());
-        let info = ICONINFO {
-            fIcon: 1,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask,
-            hbmColor: color.bitmap,
-        };
-        let icon = CreateIconIndirect(&info);
-        DeleteObject(mask);
-        icon
+        let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        LoadImageW(GetModuleHandleW(null()), FIRST, IMAGE_ICON, w, h, 0)
     }
 }
 
@@ -1658,6 +1637,8 @@ fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
             }
         }
         Shell_NotifyIconW(what, &d);
+        // The tray has made a copy.
+        DestroyIcon(d.hIcon);
     }
 }
 

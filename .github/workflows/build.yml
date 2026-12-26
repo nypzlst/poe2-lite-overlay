@@ -48,6 +48,11 @@ jobs:
           $p = Start-Process $exe -ArgumentList '--expect', $version -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Программа не подтвердила версию $version" }
 
+          # The icon is put in by hand in build.rs, so nobody else would notice.
+          Add-Type -Namespace Win -Name Shell -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconExW(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+          $icons = [Win.Shell]::ExtractIconExW((Resolve-Path $exe).Path, -1, $null, $null, 0)
+          if ($icons -ne 1) { throw "В программе нет иконки" }
+
           $text = Get-Content CHANGELOG.md -Raw -Encoding utf8
           $section = [regex]::Match($text, "(?ms)^## $([regex]::Escape($version))\b[^\n]*\n(.*?)(?=^## |\z)")
           if (-not $section.Success) { throw "В CHANGELOG.md нет раздела $version" }
