@@ -337,6 +337,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 After::Focus(to) => {
                     SetForegroundWindow(to);
+                    // Hidden while typing, the window stays the active one of
+                    // its thread, and Windows does not give it the keyboard
+                    // when it comes back.
+                    if to == hwnd {
+                        SetFocus(hwnd);
+                    }
                 }
                 After::PickGuide => {
                     let file = pick_guide(hwnd);
@@ -1107,7 +1113,7 @@ impl Host {
 
     /// Typing needs real keyboard focus; clicking around does not.
     fn activate(&mut self, after: &mut Vec<After>) {
-        if unsafe { GetForegroundWindow() } != self.hwnd {
+        if unsafe { GetForegroundWindow() != self.hwnd || GetFocus() != self.hwnd } {
             unsafe { set_activatable(self.hwnd, true) };
             after.push(After::Focus(self.hwnd));
         }

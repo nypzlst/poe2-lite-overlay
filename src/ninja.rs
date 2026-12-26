@@ -38,6 +38,36 @@ pub struct Rates {
     pub divine: HashMap<String, f64>,
 }
 
+/// What sums are shown in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    /// Whatever people would name such a price in.
+    #[default]
+    Auto,
+    Exalted,
+    Chaos,
+    Divine,
+}
+
+impl Unit {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Exalted, Self::Chaos, Self::Divine];
+
+    /// Trade id of the currency for this sum and its price in exalted orbs.
+    pub fn of(self, ex: f64, rates: &Rates) -> (&'static str, f64) {
+        let price = |id: &'static str| (id, rates.exalted(id).unwrap_or(0.0));
+        let (chaos, divine) = (price("chaos"), ("divine", rates.exalted_per_divine));
+        let pick = match self {
+            Self::Auto if divine.1 > 0.0 && ex.abs() >= divine.1 => divine,
+            Self::Auto if chaos.1 > 1.0 && ex.abs() >= 3.0 * chaos.1 => chaos,
+            Self::Chaos => chaos,
+            Self::Divine => divine,
+            Self::Auto | Self::Exalted => ("exalted", 1.0),
+        };
+        // Without rates there is nothing to convert to.
+        if pick.1 > 0.0 { pick } else { ("exalted", 1.0) }
+    }
+}
+
 #[derive(Deserialize)]
 struct Page {
     core: Core,

@@ -67,6 +67,8 @@ struct Death {
 #[derive(Default)]
 struct Log {
     start: Option<u64>,
+    /// When the session before this one was over.
+    before: Option<u64>,
     /// Timestamp of the latest line, parsed only when needed.
     last: String,
     closed: bool,
@@ -119,6 +121,7 @@ impl Log {
             && now.saturating_sub(last) > BREAK
         {
             self.start = Some(now);
+            self.before = Some(last);
         }
     }
 
@@ -383,7 +386,12 @@ impl Stats {
 #[derive(Debug, PartialEq)]
 pub struct Income {
     pub exalted: f64,
+    /// Of this session, between the two counts.
     pub seconds: u64,
+    /// Time of the first count if that was before this session.
+    pub since: Option<u64>,
+    /// There was play before this session that nobody has counted.
+    unseen: bool,
     /// `(currency id, change, worth in exalted)`, the most valuable first.
     pub parts: Vec<(String, i64, f64)>,
 }
@@ -411,13 +419,15 @@ impl Income {
         Self {
             exalted: parts.iter().map(|p| p.2).sum(),
             seconds: b.time.saturating_sub(a.time),
+            since: None,
+            unseen: false,
             parts,
         }
     }
 
     /// Meaningless for a few minutes, so only after ten.
     pub fn per_hour(&self) -> Option<f64> {
-        (self.seconds >= 600).then_some(self.exalted * 3600.0 / self.seconds as f64)
+        (self.seconds >= 600 && !self.unseen).then_some(self.exalted * 3600.0 / self.seconds as f64)
     }
 }
 
@@ -429,8 +439,10 @@ pub struct Session {
     /// First count of the currency tab, before there were others.
     #[serde(skip_serializing)]
     base: Option<Shot>,
-    /// First count of every tab in this session, by the tab's id.
+    /// What every tab is compared with, by the tab's id.
     pub bases: Vec<(u64, Shot)>,
+    /// When the first of them was chosen, which was in this session.
+    began: u64,
     #[serde(skip)]
     log: Log,
     #[serde(skip)]
@@ -496,20 +508,49 @@ impl Session {
 
     pub fn upgraded(mut self) -> Self {
         self.bases.extend(self.base.take().map(|b| (1, b)));
+        if self.began == 0 {
+            self.began = self.bases.iter().map(|b| b.1.time).min().unwrap_or(0);
+        }
         self
     }
 
-    /// A fresh count of a tab: the first one is its baseline.
-    pub fn counted(&mut self, tab: u64, shot: &Shot) {
-        let start = self.log.start.unwrap_or(0).max(self.since);
-        let no_log = self.log.start.is_none();
-        self.bases.retain(|(_, b)| {
-            let long_ago = shot.time.saturating_sub(b.time) > 12 * 3600;
-            local(b.time) >= start && !(no_log && long_ago)
-        });
-        if self.bases.iter().all(|(id, _)| *id != tab) {
-            self.bases.push((tab, shot.clone()));
+    fn start(&self) -> u64 {
+        self.log.start.unwrap_or(0).max(self.since)
+    }
+
+    pub fn forget(&mut self) {
+        self.bases.clear();
+        self.began = 0;
+    }
+
+    /// A fresh count of a tab. The first one of a session is compared with the
+    /// last one `before` it: by then the income may already be in the stash.
+    pub fn counted(&mut self, tab: u64, shot: &Shot, before: Option<Shot>) {
+        let long_ago = shot.time.saturating_sub(self.began) > 12 * 3600;
+        if local(self.began) < self.start() || (self.log.start.is_none() && long_ago) {
+            self.forget();
         }
+        if self.bases.is_empty() {
+            self.began = shot.time;
+        }
+        if self.bases.iter().all(|(id, _)| *id != tab) {
+            let base = before.unwrap_or_else(|| shot.clone());
+            self.bases.push((tab, base));
+        }
+    }
+
+    /// Seconds of play between that local time and this session.
+    fn unseen(&self, from: u64) -> u64 {
+        let Some(start) = self.log.start else {
+            return u64::MAX;
+        };
+        let restarted = self.since.saturating_sub(from.max(start));
+        let earlier = match self.log.before {
+            _ if from >= start => 0,
+            Some(end) => end.saturating_sub(from),
+            None => u64::MAX,
+        };
+        restarted.saturating_add(earlier)
     }
 
     /// A misread number was corrected before the second count.
@@ -542,12 +583,20 @@ impl Session {
                 }
             }
         }
-        sum.map(|(a, b)| Income::between(&a, &b, rates))
+        let (a, b) = sum?;
+        let mut i = Income::between(&a, &b, rates);
+        let (from, start) = (local(a.time), self.start());
+        if from < start {
+            i.since = Some(a.time);
+            i.seconds = local(b.time).saturating_sub(start);
+            i.unseen = self.unseen(from) > 600;
+        }
+        Some(i)
     }
 
     pub fn start_over(&mut self) {
         self.since = local_now();
-        self.bases.clear();
+        self.forget();
     }
 }
 
@@ -731,13 +780,13 @@ mod tests {
         let mut s = Session::default();
         let now = trade::now();
         let first = tab(1, now, &[("chaos", 10), ("aug", 3)]);
-        s.counted(1, &first.shot());
+        s.counted(1, &first.shot(), None);
         assert_eq!(s.income(&[first], &rates), None);
         // Corrected before the second count: the baseline follows.
         let first = tab(1, now, &[("chaos", 14), ("aug", 3)]);
         s.corrected(1, &first.shot());
         let second = tab(1, now + 1800, &[("chaos", 10), ("divine", 1)]);
-        s.counted(1, &second.shot());
+        s.counted(1, &second.shot(), None);
         s.corrected(1, &second.shot());
         let i = s.income(std::slice::from_ref(&second), &rates).unwrap();
         assert_eq!(i.exalted, 80.0);
@@ -749,7 +798,7 @@ mod tests {
         // Another tab seen for the first time is no income, later it is; what
         // was moved between the two cancels out.
         let other = tab(2, now + 1900, &[("divine", 5)]);
-        s.counted(2, &other.shot());
+        s.counted(2, &other.shot(), None);
         let both = [second, other];
         assert_eq!(s.income(&both, &rates).unwrap().exalted, 80.0);
         let moved = [
@@ -758,6 +807,48 @@ mod tests {
         ];
         let i = s.income(&moved, &rates).unwrap();
         assert_eq!((i.exalted, i.seconds), (80.0, 3700));
+    }
+
+    #[test]
+    fn the_first_count_of_a_session_is_compared_with_the_last_one() {
+        let rates = Rates {
+            exalted_per_divine: 350.0,
+            divine: [("chaos".to_owned(), 0.04)].into(),
+            ..Rates::default()
+        };
+        let now = trade::now();
+        let hour = 3600;
+        let old = tab(1, now - 10 * hour, &[("chaos", 17), ("exalted", 23)]);
+        let new = tab(1, now, &[("chaos", 20), ("exalted", 34)]);
+        let session = |ended: u64| {
+            let mut s = Session::default();
+            s.log.start = Some(local(now - hour));
+            s.log.before = Some(local(ended));
+            s.counted(1, &new.shot(), Some(old.shot()));
+            s
+        };
+        // The game was closed right after the count.
+        let s = session(now - 10 * hour + 60);
+        let i = s.income(std::slice::from_ref(&new), &rates).unwrap();
+        assert_eq!((i.exalted, i.since), (53.0, Some(old.time)));
+        assert_eq!((i.seconds, i.per_hour()), (hour, Some(53.0)));
+        // Two more hours of play that were not counted: no idea how fast.
+        let s = session(now - 8 * hour);
+        let i = s.income(std::slice::from_ref(&new), &rates).unwrap();
+        assert_eq!((i.exalted, i.per_hour()), (53.0, None));
+        // The next count belongs to the same session and keeps the base, also
+        // after the program was closed and opened.
+        let saved = serde_json::to_string(&s).unwrap();
+        let mut s = serde_json::from_str::<Session>(&saved).unwrap().upgraded();
+        s.log.start = Some(local(now - hour));
+        let later = tab(1, now + 60, &[("chaos", 21), ("exalted", 34)]);
+        s.counted(1, &later.shot(), Some(new.shot()));
+        assert_eq!(s.income(&[later], &rates).unwrap().exalted, 67.0);
+        // A new session starts from there.
+        s.log.start = Some(local(now + 5 * hour));
+        let last = tab(1, now + 6 * hour, &[("chaos", 22), ("exalted", 34)]);
+        s.counted(1, &last.shot(), Some(new.shot()));
+        assert_eq!(s.income(&[last], &rates).unwrap().exalted, 28.0);
     }
 
     #[test]

@@ -387,7 +387,7 @@ impl App {
             self.stash = old.upgraded();
         }
         if self.stash.league != self.cfg.league {
-            self.session.bases.clear();
+            self.session.forget();
         }
         self.stash.league.clone_from(&self.cfg.league);
         self.actions.push(Action::Apply);
@@ -640,6 +640,7 @@ impl App {
             });
             digits.push(s.number);
         }
+        let before: Vec<_> = self.stash.tabs.iter().map(|t| (t.id, t.shot())).collect();
         let i = self.stash.put(Counted {
             id: 0,
             kind: got.kind,
@@ -650,7 +651,8 @@ impl App {
         let tab = &self.stash.tabs[i];
         let (id, shot) = (tab.id, tab.shot());
         self.refresh_session();
-        self.session.counted(id, &shot);
+        let before = before.into_iter().find(|(i, _)| *i == id);
+        self.session.counted(id, &shot, before.map(|b| b.1));
         self.open = Some(id);
         self.readings = (id, digits);
         self.stash_changed();

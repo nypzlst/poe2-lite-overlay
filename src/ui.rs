@@ -20,7 +20,7 @@ use crate::item::{Item, Rarity};
 use crate::killers::Stone;
 use crate::lang::Lang;
 use crate::maps::{self, Danger};
-use crate::ninja::Rates;
+use crate::ninja::{Rates, Unit};
 use crate::query::{Filter, Tag};
 use crate::session::{Income, Stats, local};
 use crate::stash::{Counted, Pile, Price};
@@ -166,24 +166,52 @@ pub fn num(v: f64) -> String {
     out
 }
 
-/// Price in the unit people would actually use for it.
-pub fn money(ex: f64, rates: &Rates) -> String {
-    let d = rates.exalted_per_divine;
-    if d > 0.0 && ex.abs() >= d {
-        format!("{} бож.", num(ex / d))
-    } else {
-        format!("{} возв.", num(ex))
+/// A sum in the unit the player has chosen.
+pub fn money(ex: f64, rates: &Rates, unit: Unit) -> String {
+    let (id, price) = unit.of(ex, rates);
+    in_unit(ex / price, id)
+}
+
+fn in_unit(n: f64, id: &str) -> String {
+    let n = num(n);
+    let word = match id {
+        "divine" => "бож.",
+        "chaos" => chaoses(&n),
+        _ => "возв.",
+    };
+    format!("{n} {word}")
+}
+
+/// 1 хаос, 3 хаоса, 18,5 хаоса, 20 хаосов.
+fn chaoses(n: &str) -> &'static str {
+    let digits: Vec<char> = n.chars().filter(char::is_ascii_digit).collect();
+    match digits.as_slice() {
+        _ if n.contains(',') => "хаоса",
+        [.., '1', _] => "хаосов",
+        [.., '1'] => "хаос",
+        [.., '2'..='4'] => "хаоса",
+        _ => "хаосов",
     }
 }
 
-/// Trade id of the unit `money` picks.
-fn unit(ex: f64, rates: &Rates) -> &'static str {
-    let d = rates.exalted_per_divine;
-    if d > 0.0 && ex.abs() >= d {
-        "divine"
-    } else {
-        "exalted"
+/// The same sum in the other units, as far as it makes sense there.
+fn also(ex: f64, rates: &Rates, unit: Unit) -> String {
+    let (shown, _) = unit.of(ex, rates);
+    let others = [Unit::Exalted, Unit::Chaos, Unit::Divine];
+    let others = others.iter().map(|u| u.of(ex, rates));
+    let mut out: Vec<String> = vec![];
+    for (id, price) in others {
+        let t = in_unit(ex / price, id);
+        if id != shown && (ex / price).abs() >= 0.1 && !out.contains(&t) {
+            out.push(t);
+        }
     }
+    out.join("  ·  ")
+}
+
+/// Trade id of the unit `money` picks.
+fn unit(ex: f64, app: &App) -> &'static str {
+    app.cfg.unit.of(ex, &app.rates).0
 }
 
 /// Where icons come from: the paths and the pictures themselves.
@@ -648,11 +676,17 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
         (Answer::Maybe, _) => ("Похоже на вещь из гайда".into(), GOOD),
         (Answer::On, _) => ("Это на тебе".into(), TEXT),
         (_, Some(Some(p))) if p >= app.cfg.junk => (
-            format!("Продать, похожие около {}", money(p, &app.rates)),
+            format!(
+                "Продать, похожие около {}",
+                money(p, &app.rates, app.cfg.unit)
+            ),
             GOLD,
         ),
         (_, Some(Some(p))) => (
-            format!("Можно выкинуть, похожие около {}", money(p, &app.rates)),
+            format!(
+                "Можно выкинуть, похожие около {}",
+                money(p, &app.rates, app.cfg.unit)
+            ),
             DIM,
         ),
         (_, Some(None)) => ("Похожих не продают, цену не знаю".into(), DIM),
@@ -892,20 +926,18 @@ fn rate_card(ui: &mut Ui, app: &App, it: &Item, id: &str) {
     };
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        icon(ui, app.art(), unit(ex, &app.rates), 28.0);
-        ui.label(strong(money(ex, &app.rates), 24.0).color(GOLD));
+        icon(ui, app.art(), unit(ex, app), 28.0);
+        ui.label(strong(money(ex, &app.rates, app.cfg.unit), 24.0).color(GOLD));
     });
-    let other = if ex >= app.rates.exalted_per_divine {
-        format!("{} возв. за штуку", num(ex))
-    } else {
-        format!("{} бож. за штуку", num(ex / app.rates.exalted_per_divine))
-    };
-    ui.label(small(other));
+    let other = also(ex, &app.rates, app.cfg.unit);
+    if !other.is_empty() {
+        ui.label(small(other + " за штуку"));
+    }
     if it.stack > 1 {
         ui.label(format!(
             "Вся стопка, {} шт.: {}",
             it.stack,
-            money(ex * f64::from(it.stack), &app.rates)
+            money(ex * f64::from(it.stack), &app.rates, app.cfg.unit)
         ));
     }
     ui.label(small(format!(
@@ -1119,10 +1151,14 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
                 Some((ex, n)) => {
                     ui.horizontal(|ui| {
                         ui.label(strong("≈", 20.0).color(GOLD));
-                        icon(ui, app.art(), unit(ex, &app.rates), 24.0);
-                        ui.label(strong(money(ex, &app.rates), 20.0).color(GOLD));
+                        icon(ui, app.art(), unit(ex, app), 24.0);
+                        ui.label(strong(money(ex, &app.rates, app.cfg.unit), 20.0).color(GOLD));
                         ui.label(small(format!("середина {n} дешёвых лотов")));
                     });
+                    let other = also(ex, &app.rates, app.cfg.unit);
+                    if !other.is_empty() {
+                        ui.label(small(other));
+                    }
                 }
                 None if app.rates_busy => {
                     ui.label(small("Загружаю курсы…"));
@@ -1140,6 +1176,7 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
             let fresh = fresh.unwrap_or_default();
             ui.label(small(format!("Найдено: {total}{fresh}")));
         });
+    let typical = trade::typical(&f.listings, |c| app.rates.exalted(c)).map_or(0.0, |t| t.0);
     scroll()
         .id_salt("listings")
         .max_height(ui.available_height().max(120.0))
@@ -1147,13 +1184,12 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
             for l in &f.listings {
                 row(ui, 20.0, rtl(), |ui| {
                     cell(ui, 62.0, small(ago(l.listed)));
-                    let rate = app
-                        .rates
-                        .exalted(&l.currency)
-                        .filter(|_| l.currency != "exalted");
-                    let same =
-                        rate.map_or(String::new(), |r| format!("{} возв.", num(l.amount * r)));
-                    cell(ui, 90.0, small(same));
+                    // All in one unit, to compare them at a glance.
+                    let (id, price) = app.cfg.unit.of(typical, &app.rates);
+                    let rate = app.rates.exalted(&l.currency);
+                    let same = rate.filter(|_| l.currency != id);
+                    let same = same.map(|r| in_unit(l.amount * r / price, id));
+                    cell(ui, 90.0, small(same.unwrap_or_default()));
                     ui.with_layout(ltr(), |ui| {
                         icon(ui, app.art(), &l.currency, 18.0);
                         let name = currency(&l.currency, app.db.as_deref());
@@ -1171,20 +1207,16 @@ fn stash(ui: &mut Ui, app: &mut App) {
     let r = &app.rates;
     let total = app.stash.total(r);
     ui.horizontal(|ui| {
-        icon(ui, app.art(), unit(total, r), 32.0);
-        ui.label(strong(money(total, r), 28.0).color(GOLD));
+        icon(ui, app.art(), unit(total, app), 32.0);
+        ui.label(strong(money(total, r, app.cfg.unit), 28.0).color(GOLD));
     });
-    let mut line = if r.exalted_per_divine > 0.0 && total >= r.exalted_per_divine {
-        format!("{} возв.", num(total))
-    } else {
-        String::new()
-    };
-    if let Some((d, since)) = app.stash.change() {
-        let sign = if d >= 0.0 { "+" } else { "" };
-        line += &format!("   {sign}{} бож. с {}", num(d), short_date(since));
-    }
+    let line = also(total, r, app.cfg.unit);
     if !line.is_empty() {
-        ui.label(small(line.trim()));
+        ui.label(small(line));
+    }
+    if let Some((d, since)) = app.stash.change() {
+        let d = signed(d * r.exalted_per_divine, r, app.cfg.unit);
+        ui.label(small(format!("{d} с {}", short_date(since))));
     }
     if app.rates_busy {
         ui.label(small("Обновляю курсы…"));
@@ -1216,6 +1248,30 @@ fn short_date(d: &str) -> String {
         (Some(m), Some(d)) => format!("{d}.{m}"),
         _ => d.to_owned(),
     }
+}
+
+/// `в 4:37`, with the date unless it was today.
+fn moment(unix: u64) -> String {
+    let (t, now) = (local(unix), local(trade::now()));
+    let time = format!("в {}", clock(t));
+    if t / 86_400 == now / 86_400 {
+        return time;
+    }
+    let (month, day) = month_day(t / 86_400);
+    format!("{day}.{month:02} {time}")
+}
+
+/// Of a day counted from 1970-01-01.
+fn month_day(days: u64) -> (u64, u64) {
+    // Years that begin in March have their odd day at the end.
+    let of_era = (days + 719_468) % 146_097;
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    (
+        if m < 10 { m + 3 } else { m - 9 },
+        of_year - (153 * m + 2) / 5 + 1,
+    )
 }
 
 fn sparkline(ui: &mut Ui, days: &[crate::stash::Day]) {
@@ -1316,7 +1372,7 @@ fn arrow(ui: &mut Ui, open: bool, color: Color32) {
 
 fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
     let some = !app.stash.tabs.is_empty();
-    let sum = some.then(|| money(app.stash.tabs_total(&app.rates), &app.rates));
+    let sum = some.then(|| money(app.stash.tabs_total(&app.rates), &app.rates, app.cfg.unit));
     section(ui, "Валюта по вкладкам", sum);
     let hint = app.cfg.snapshot.label();
     ui.label(small(if some {
@@ -1342,7 +1398,10 @@ fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
             if x.on_hover_text("Убрать вкладку из подсчёта").clicked() {
                 forget = Some(t.id);
             }
-            ui.label(strong(money(t.total(&app.rates), &app.rates), 13.0));
+            ui.label(strong(
+                money(t.total(&app.rates), &app.rates, app.cfg.unit),
+                13.0,
+            ));
             ui.with_layout(ltr(), |ui| {
                 let rest = ui.available_rect_before_wrap();
                 let r = ui.interact(rest, ui.id().with(("tab", t.id)), Sense::click());
@@ -1410,7 +1469,7 @@ fn piles(ui: &mut Ui, app: &mut App, t: &mut Counted) -> bool {
             ui.with_layout(rtl(), |ui| {
                 let price = app.rates.exalted(p.id());
                 ui.label(small(price.map_or("нет цены".into(), |r| {
-                    money(r * f64::from(p.count), &app.rates)
+                    money(r * f64::from(p.count), &app.rates, app.cfg.unit)
                 })));
                 ui.with_layout(ltr(), |ui| {
                     icon(ui, app.art(), p.id(), 20.0);
@@ -1452,7 +1511,7 @@ fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
     section(
         ui,
         "Отдельные вещи",
-        some.then(|| money(app.stash.items_total(&app.rates), &app.rates)),
+        some.then(|| money(app.stash.items_total(&app.rates), &app.rates, app.cfg.unit)),
     );
     ui.label(small(format!(
         "Навести на предмет и нажать {}",
@@ -1480,7 +1539,7 @@ fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
                 match &mut k.price {
                     Price::Rate(id) => {
                         let t = app.rates.exalted(id).map_or("нет цены".into(), |r| {
-                            money(r * f64::from(k.count), &app.rates)
+                            money(r * f64::from(k.count), &app.rates, app.cfg.unit)
                         });
                         ui.label(small(t));
                     }
@@ -1538,7 +1597,7 @@ fn lots(ui: &mut Ui, app: &mut App) {
             .iter()
             .filter_map(|l| Some(app.rates.exalted(&l.currency)? * l.amount))
             .sum();
-        ui.label(strong(money(sum, &app.rates), 16.0).color(GOLD));
+        ui.label(strong(money(sum, &app.rates, app.cfg.unit), 16.0).color(GOLD));
         let mut t = format!("Вещей с ценой: {}", f.listings.len());
         if f.total as usize > f.listings.len() {
             t += &format!(" (сайт показал не все {})", f.total);
@@ -2151,9 +2210,9 @@ fn clock(local: u64) -> String {
     format!("{}:{:02}", local / 3600 % 24, local / 60 % 60)
 }
 
-fn signed(ex: f64, rates: &Rates) -> String {
+fn signed(ex: f64, rates: &Rates, unit: Unit) -> String {
     let sign = if ex > 0.0 { "+" } else { "" };
-    sign.to_owned() + &money(ex, rates)
+    sign.to_owned() + &money(ex, rates, unit)
 }
 
 fn session(ui: &mut Ui, app: &mut App) {
@@ -2213,22 +2272,35 @@ fn income(ui: &mut Ui, app: &App) {
                 "Первый подсчёт в {}. Нажми {key} на той же вкладке ещё раз, когда поиграешь.",
                 clock(local(t))
             ),
-            None => format!("Нажми {key} на вкладке с валютой сейчас и ещё раз, когда поиграешь."),
+            None if app.stash.tabs.is_empty() => {
+                format!("Нажми {key} на вкладке с валютой сейчас и ещё раз, когда поиграешь.")
+            }
+            None => format!("Нажми {key} на вкладке с валютой, сравню с прошлым подсчётом."),
         }));
         return;
     };
     let color = if i.exalted < 0.0 { BAD } else { GOLD };
     ui.horizontal(|ui| {
-        icon(ui, app.art(), unit(i.exalted, &app.rates), 32.0);
-        ui.label(strong(signed(i.exalted, &app.rates), 28.0).color(color));
+        icon(ui, app.art(), unit(i.exalted, app), 32.0);
+        ui.label(strong(signed(i.exalted, &app.rates, app.cfg.unit), 28.0).color(color));
         if let Some(h) = i.per_hour() {
-            ui.label(strong(format!("{} в час", signed(h, &app.rates)), 15.0));
+            ui.label(strong(
+                format!("{} в час", signed(h, &app.rates, app.cfg.unit)),
+                15.0,
+            ));
         }
     });
-    ui.label(small(format!(
-        "По вкладкам, посчитанным дважды, за {}. Обновить: {key}.",
-        span(i.seconds)
-    )));
+    let other = also(i.exalted, &app.rates, app.cfg.unit);
+    if !other.is_empty() {
+        ui.label(small(other));
+    }
+    ui.label(small(match i.since {
+        Some(t) => format!("С прошлого подсчёта, {}. Обновить: {key}.", moment(t)),
+        None => format!(
+            "По вкладкам, посчитанным дважды, за {}. Обновить: {key}.",
+            span(i.seconds)
+        ),
+    }));
     changes(ui, app, &i);
 }
 
@@ -2236,7 +2308,7 @@ fn changes(ui: &mut Ui, app: &App, i: &Income) {
     const SHOW: usize = 6;
     for (id, n, worth) in i.parts.iter().take(SHOW) {
         row(ui, 20.0, rtl(), |ui| {
-            cell(ui, 84.0, small(signed(*worth, &app.rates)));
+            cell(ui, 84.0, small(signed(*worth, &app.rates, app.cfg.unit)));
             let color = if *n > 0 { GOOD } else { BAD };
             let count = RichText::new(format!("{n:+}")).size(13.0).color(color);
             cell(ui, 44.0, count);
@@ -2379,9 +2451,13 @@ fn rates(ui: &mut Ui, app: &mut App) {
                     ui.set_height(20.0);
                     ui.with_layout(rtl(), |ui| {
                         ui.label(
-                            RichText::new(money(d * app.rates.exalted_per_divine, &app.rates))
-                                .size(13.0)
-                                .color(GOLD),
+                            RichText::new(money(
+                                d * app.rates.exalted_per_divine,
+                                &app.rates,
+                                app.cfg.unit,
+                            ))
+                            .size(13.0)
+                            .color(GOLD),
                         );
                         ui.with_layout(ltr(), |ui| {
                             icon(ui, app.art(), id, 20.0);
@@ -2447,6 +2523,21 @@ fn settings(ui: &mut Ui, app: &mut App) {
             let r = ui.add(number(&mut app.cfg.junk).speed(0.1).range(0.0..=1e6));
             apply |= r.drag_stopped() || r.lost_focus();
             ui.label("возв.");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Суммы в");
+            for u in Unit::ALL {
+                let t = match u {
+                    Unit::Auto => "чём удобнее",
+                    Unit::Exalted => "возвышениях",
+                    Unit::Chaos => "хаосах",
+                    Unit::Divine => "божественных",
+                };
+                if ui.selectable_label(app.cfg.unit == u, t).clicked() {
+                    app.cfg.unit = u;
+                    apply = true;
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Размер окна");
@@ -2556,6 +2647,38 @@ fn settings(ui: &mut Ui, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sums_are_shown_in_a_fitting_unit() {
+        let r = Rates {
+            exalted_per_divine: 350.0,
+            divine: [("chaos".to_owned(), 0.04)].into(),
+            ..Rates::default()
+        };
+        let auto = |ex| money(ex, &r, Unit::Auto);
+        assert_eq!(auto(38.0), "38 возв.");
+        assert_eq!(auto(-42.0), "-3 хаоса");
+        assert_eq!(auto(259.0), "18,5 хаоса");
+        assert_eq!(auto(294.0), "21 хаос");
+        assert_eq!(auto(700.0), "2 бож.");
+        assert_eq!(money(700.0, &r, Unit::Chaos), "50 хаосов");
+        assert_eq!(money(154.0, &r, Unit::Chaos), "11 хаосов");
+        assert_eq!(money(700.0, &r, Unit::Exalted), "700 возв.");
+        assert_eq!(also(700.0, &r, Unit::Auto), "700 возв.  ·  50 хаосов");
+        assert_eq!(also(1.0, &r, Unit::Auto), "");
+        // Not loaded yet.
+        let none = Rates::default();
+        assert_eq!(money(700.0, &none, Unit::Divine), "700 возв.");
+        assert_eq!(also(700.0, &none, Unit::Chaos), "");
+    }
+
+    #[test]
+    fn dates_are_right() {
+        assert_eq!(month_day(0), (1, 1));
+        assert_eq!(month_day(19_782), (2, 29)); // 2024
+        assert_eq!(month_day(20_813), (12, 26)); // 2026
+        assert_eq!(month_day(20_819), (1, 1));
+    }
 
     #[test]
     fn numbers_read_naturally() {

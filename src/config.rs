@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lang::Lang;
 use crate::maps::Danger;
+use crate::ninja::Unit;
 
 pub const ALT: u8 = 1;
 pub const CTRL: u8 = 2;
@@ -98,6 +99,8 @@ pub struct Config {
     pub game_dir: String,
     /// In exalted orbs: cheaper things are not worth the trouble of selling.
     pub junk: f64,
+    /// What sums are shown in.
+    pub unit: Unit,
     /// An item has been checked at least once.
     pub tried: bool,
     /// The first steps are not to be shown any more.
@@ -128,6 +131,7 @@ impl Default for Config {
             deals_place: None,
             game_dir: String::new(),
             junk: 5.0,
+            unit: Unit::Auto,
             tried: false,
             no_hints: false,
             dangers: vec![],
