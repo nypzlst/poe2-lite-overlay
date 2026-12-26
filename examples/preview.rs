@@ -541,6 +541,12 @@ fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
     show(s, app, 4, price(60.0), "4m-verdict-sell");
     show(s, app, 1, price(1.0), "4n-verdict-junk");
     show(s, app, 0, Look::Idle, "4o-verdict-idle");
+    show(s, app, 9, price(1.0), "4q-verdict-flask");
+    app.put_on("Flask1");
+    show(s, app, 11, price(1.0), "4r-verdict-charm");
+    app.put_on("Charm1");
+    s.save(app, "4s-verdict-charm-on");
+    show(s, app, 13, price(1.0), "4t-verdict-charm-wear");
     app.tab = Tab::Guide;
     s.save(app, "4p-guide-worn");
     app.guide = guide;
@@ -553,6 +559,9 @@ const WEAR: &str = r#"{"name": "Bolt", "skills": [], "passives": [], "inventory_
 {"inventory_id": "Ring2", "additional_text": "Ruby Ring\n1. +150 to maximum Mana\n2. +31% to Fire Resistance\n3. 35% increased Cold Damage"},
 {"inventory_id": "BodyArmour1", "additional_text": "Vile Robe\n1. +38 to Spirit\n2. +31% to Fire Resistance\n3. +100 to maximum Life"},
 {"inventory_id": "Helm1", "unique_name": "Scold's Bridle"},
+{"inventory_id": "Flask1", "slot_x": 0, "additional_text": "Transcendent Life Flask\n1. 56% increased Amount Recovered\n2. 21% Chance to gain a charge when you kill an enemy"},
+{"inventory_id": "Charm1", "slot_x": 0, "additional_text": "Thawing Charm\n1. 31% increased maximum Charges"},
+{"inventory_id": "Charm1", "slot_x": 1, "unique_name": "Sanguis Heroum"},
 {"inventory_id": "Weapon1", "additional_text": "Siphoning Wand\n1. +5 to Level of all Spell Skills"}]}"#;
 
 /// With `GAME_DIR` set the last picture uses the real log.

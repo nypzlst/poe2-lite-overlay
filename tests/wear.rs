@@ -1,4 +1,5 @@
 //! "Wear, sell or throw away" on made-up items and a made-up guide.
+use std::cmp::Ordering;
 use std::fs;
 
 use poe2_lite_overlay::guide::Guide;
@@ -159,11 +160,172 @@ fn the_named_unique_is_the_one_to_wear() {
     let other = unique(&p.db, "Rings", "Death Rush", "Iron Ring");
     assert_ne!(p.ask(&other).answer, Answer::Wear);
 
-    // Charms have no place of their own, only the name counts.
-    let charm = |name| unique(&p.db, "Charms", name, "Ruby Charm");
-    assert_eq!(p.ask(&charm("Nascent Hope")).answer, Answer::Wear);
+    // Jewels have no place of their own, only the name counts.
     let ask = |it: &Item| wear::advise(it, &p.guide, &p.wardrobe, &p.names, &p.db);
-    assert_eq!(ask(&charm("Another One")), None);
+    assert_eq!(ask(&unique(&p.db, "Jewels", "Another One", "Ruby")), None);
+}
+
+/// A magic item: its name is the base with a word before and after it.
+fn magic(db: &Db, class: &str, name: &str, mods: &[&str]) -> Item {
+    let mods: String = mods
+        .iter()
+        .map(|m| format!("{{ Prefix Modifier \"X\" (Tier: 1) }}\n{m}\n"))
+        .collect();
+    let text = format!(
+        "Item Class: {class}\nRarity: Magic\n{name}\n--------\nItem Level: 80\n--------\n{mods}"
+    );
+    item::parse(&text, db).expect("item")
+}
+
+/// A guide with both flasks and three charms, the way the game saves them.
+fn hung() -> Player {
+    let mut p = Player::new();
+    let slot = |id: &str, x: u32, text: &str| json!({"inventory_id": id, "slot_x": x, "additional_text": text});
+    let named = |id: &str, x: u32, name: &str| json!({"inventory_id": id, "slot_x": x, "unique_name": name});
+    let v = json!({"name": "G", "skills": [], "passives": [], "inventory_slots": [
+        slot("Flask1", 0, "Transcendent Life Flask\n1. 56% increased Amount Recovered\n\
+            2. 30% increased maximum Charges"),
+        named("Flask1", 1, "Melting Maelstrom"),
+        slot("Charm1", 0, "Thawing Charm\n1. 31% increased maximum Charges\n\
+            2. Something the site has never heard of"),
+        named("Charm1", 1, "Nascent Hope"),
+        slot("Charm1", 2, "Stone Charm"),
+    ]});
+    p.guide = Guide::parse(&v.to_string()).unwrap();
+    for (base, class) in [
+        ("giant life flask", "LifeFlask"),
+        ("transcendent life flask", "LifeFlask"),
+        ("ultimate life flask", "LifeFlask"),
+        ("ultimate mana flask", "ManaFlask"),
+        ("thawing charm", "UtilityFlask"),
+    ] {
+        p.names.kinds.insert(base.into(), class.into());
+    }
+    p
+}
+
+#[test]
+fn flasks_have_a_place_each() {
+    let mut p = hung();
+    let life = |p: &Player, name: &str, mods: &[&str]| magic(&p.db, "Life Flasks", name, mods);
+    let (more, charges) = (
+        "60% increased Amount Recovered",
+        "30% increased maximum Charges",
+    );
+    let poor = life(&p, "Transcendent Life Flask of X", &[charges]);
+    assert_eq!(poor.base, "Transcendent Life Flask");
+    assert_eq!(wear::places(&poor), ["Flask1"]);
+    let a = p.ask(&poor);
+    assert_eq!(
+        (a.answer, a.have.len(), a.miss.len()),
+        (Answer::Maybe, 1, 1)
+    );
+
+    p.wears("Flask1", &poor);
+    assert_eq!(p.ask(&poor).answer, Answer::On);
+    let good = life(&p, "Y Transcendent Life Flask of X", &[more, charges]);
+    let a = p.ask(&good);
+    assert_eq!(
+        (a.answer, a.worn.unwrap().1, a.base),
+        (Answer::Wear, 1, None)
+    );
+    // Good modifiers do not save a flask for beginners.
+    let weak = life(&p, "Y Giant Life Flask of X", &[more, charges]);
+    let a = p.ask(&weak);
+    assert_eq!((a.answer, a.base), (Answer::No, Some(Ordering::Less)));
+    // The same modifiers on a better one are worth it, none at all are not.
+    let a = p.ask(&life(&p, "Ultimate Life Flask of X", &[charges]));
+    assert_eq!((a.answer, a.base), (Answer::Wear, Some(Ordering::Greater)));
+    assert_eq!(
+        p.ask(&life(&p, "Ultimate Life Flask", &[])).answer,
+        Answer::No
+    );
+
+    // The other one is for mana, and the guide names it.
+    let mana = magic(&p.db, "Mana Flasks", "Ultimate Mana Flask of X", &[charges]);
+    assert_eq!(wear::places(&mana), ["Flask2"]);
+    let a = p.ask(&mana);
+    assert_eq!(a.answer, Answer::No);
+    assert_eq!(a.unique.as_deref(), Some("Melting Maelstrom"));
+    let named = unique(
+        &p.db,
+        "Mana Flasks",
+        "Melting Maelstrom",
+        "Ultimate Mana Flask",
+    );
+    assert_eq!(p.ask(&named).answer, Answer::Wear);
+    p.wears("Flask2", &named);
+    assert_eq!(p.ask(&named).answer, Answer::On);
+    assert_eq!(p.ask(&poor).answer, Answer::On);
+}
+
+#[test]
+fn charms_are_chosen_by_kind_and_hang_in_any_order() {
+    let mut p = hung();
+    let charm = |p: &Player, name: &str, mods: &[&str]| magic(&p.db, "Charms", name, mods);
+    let thawing = charm(&p, "Thawing Charm of X", &["10% increased maximum Charges"]);
+    let a = p.ask(&thawing);
+    // What the site does not know is not asked for.
+    assert_eq!(
+        (a.answer, a.have.len(), a.miss.len()),
+        (Answer::Maybe, 0, 1)
+    );
+
+    // Not in the guide: it says what is.
+    let ruby = charm(&p, "Ruby Charm of X", &["31% increased maximum Charges"]);
+    let a = p.ask(&ruby);
+    assert_eq!(a.answer, Answer::No);
+    assert_eq!(a.wanted, ["Thawing Charm", "«Nascent Hope»", "Stone Charm"]);
+    p.wears("Charm3", &ruby);
+    let a = p.ask(&ruby);
+    assert_eq!((a.answer, a.wanted.len()), (Answer::On, 3));
+
+    // Now it is known which one can make way.
+    let a = p.ask(&thawing);
+    assert_eq!(
+        (a.answer, a.instead.as_deref()),
+        (Answer::Wear, Some("Ruby Charm of X"))
+    );
+    let hope = unique(&p.db, "Charms", "Nascent Hope", "Ruby Charm");
+    let a = p.ask(&hope);
+    assert_eq!(
+        (a.answer, a.unique.as_deref()),
+        (Answer::Wear, Some("Nascent Hope"))
+    );
+
+    // The place on the belt does not matter.
+    p.wears("Charm2", &thawing);
+    assert_eq!(p.ask(&thawing).answer, Answer::On);
+    let full = charm(&p, "Thawing Charm of Y", &["30% increased maximum Charges"]);
+    let a = p.ask(&full);
+    assert_eq!((a.answer, a.instead), (Answer::Wear, None));
+    assert_eq!(a.worn, Some(("Thawing Charm of X".into(), 0)));
+    p.wears("Charm2", &full);
+    let a = p.ask(&thawing);
+    assert_eq!((a.answer, a.lose.len()), (Answer::No, 1));
+    // A second one of the same name is no news either.
+    p.wears("Charm1", &hope);
+    let mut second = hope.clone();
+    second.mods[0].stat.as_mut().unwrap().value = Some(25.0);
+    assert_eq!(p.ask(&second).answer, Answer::No);
+    // One without modifiers, the guide gives only its kind.
+    assert_eq!(
+        p.ask(&charm(&p, "Stone Charm of X", &[])).answer,
+        Answer::Wear
+    );
+}
+
+/// Saved before flasks had a place: nothing the player has shown is lost.
+#[test]
+fn an_older_wardrobe_still_fits() {
+    let p = Player::new();
+    let ring = p.ring(&["+90 to maximum Life"]);
+    let saved = serde_json::to_string(&Shown::new(&ring)).unwrap();
+    assert!(!saved.contains("base"), "{saved}");
+    assert_eq!(
+        serde_json::from_str::<Shown>(&saved).unwrap(),
+        Shown::new(&ring)
+    );
 }
 
 #[test]

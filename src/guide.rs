@@ -55,6 +55,8 @@ struct RawSlot {
     unique_name: Option<String>,
     #[serde(default)]
     additional_text: Option<String>,
+    #[serde(default)]
+    slot_x: u32,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +85,8 @@ pub struct Skill {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Worn {
     pub slot: String,
+    /// Flasks share a slot, and so do charms: which of them it is.
+    pub cell: u32,
     pub unique: Option<String>,
     pub base: String,
     pub mods: Vec<String>,
@@ -142,6 +146,7 @@ impl Worn {
         };
         Some(Self {
             slot: r.inventory_id?,
+            cell: r.slot_x,
             unique,
             base,
             mods,

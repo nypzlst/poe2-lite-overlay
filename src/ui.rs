@@ -1,5 +1,6 @@
 //! The panel. Pure egui: draws `App` and records what the user asked for.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,7 +28,7 @@ use crate::statdb::{Db, Kind};
 use crate::tabs;
 use crate::trade::{self, now};
 use crate::update;
-use crate::wear::{self, Answer};
+use crate::wear::{self, Advice, Answer, Wardrobe};
 
 /// Panel width in points; the height follows the content up to a limit.
 pub const WIDTH: f32 = 440.0;
@@ -614,6 +615,21 @@ fn price(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// Where "this is on me" can put a thing, and how to call it. The order of
+/// charms means nothing, so it is asked only which one has made way.
+fn choices(places: &[&'static str], w: &Wardrobe) -> Vec<(&'static str, String)> {
+    if places != wear::CHARMS {
+        let name = |p: &&'static str| (*p, crate::guide::slot_name(p).to_owned());
+        return places.iter().map(name).collect();
+    }
+    let free = places.iter().find(|p| !w.worn.contains_key(**p));
+    let more = free.map(|p| (*p, "Ещё один".to_owned()));
+    let known = places
+        .iter()
+        .filter_map(|p| Some((*p, format!("Вместо «{}»", w.worn.get(*p)?.title))));
+    more.into_iter().chain(known).collect()
+}
+
 /// Wear, sell or throw away. Returns the place if the player says that the
 /// item is worn there.
 fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
@@ -649,24 +665,25 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
     };
     let mut place = None;
     let places = wear::places(&c.item);
+    let choices = choices(places, &app.wardrobe);
     row(ui, 26.0, rtl(), |ui| {
         let ask = |ui: &mut Ui, text: &str| {
             let r = ui.add(egui::Button::new(RichText::new(text).size(13.0)));
             r.on_hover_text("Запомню и буду сравнивать с этой вещью остальные.")
                 .clicked()
         };
-        match places {
+        match &choices[..] {
             _ if answer == Answer::On || c.item.unidentified => {}
             [] => {}
-            [one] => {
+            [(one, _)] => {
                 if ask(ui, "Это на мне") {
                     place = Some(*one);
                 }
             }
             more => {
                 ui.menu_button(RichText::new("Это на мне").size(13.0), |ui| {
-                    for p in more {
-                        if ask(ui, crate::guide::slot_name(p)) {
+                    for (p, name) in more {
+                        if ask(ui, name) {
                             place = Some(*p);
                             ui.close();
                         }
@@ -691,9 +708,14 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
             why.push("Такие вещи сверяю с гайдом только по имени".into());
         }
         None => why.push("Загружаю названия, чтобы сравнить с гайдом…".into()),
+        // The one thing worth knowing: the rest can be unfolded.
+        Some(Advice {
+            instead: Some(x), ..
+        }) => why.push(format!("Вместо «{x}», его нет в гайде")),
         Some(a) => {
             let of = a.have.len() + a.miss.len();
             match &a.unique {
+                _ if !a.wanted.is_empty() => why.push(format!("По гайду: {}", a.wanted.join(", "))),
                 Some(_) if a.answer != Answer::No => why.push("Эта вещь есть в гайде".into()),
                 Some(u)
                     if a.worn.as_ref().is_some_and(|w| w.0 == *u)
@@ -703,16 +725,24 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
                 }
                 Some(u) => why.push(format!("В гайде здесь «{u}»")),
                 None if a.other_kind => why.push("По гайду здесь другой вид оружия".into()),
+                None if of == 0 && a.answer != Answer::Silent && places == wear::CHARMS => {
+                    why.push("Такой оберег есть в гайде".into());
+                }
                 None if of == 0 => why.push("Гайд про это место ничего не говорит".into()),
                 None => {
                     let mut t = format!("По гайду свойств: {} из {of}", a.have.len());
                     if let Some((_, n)) = &a.worn {
                         t += &format!(", на тебе {n} из {of}");
-                    } else if a.answer != Answer::On {
+                    } else if !matches!(a.answer, Answer::On | Answer::Wear) {
                         t += ". Что на тебе, пока не знаю";
                     }
                     why.push(t);
                 }
+            }
+            match a.base {
+                Some(Ordering::Greater) => why.push("флакон лучше, чем на тебе".into()),
+                Some(_) => why.push("флакон слабее, чем на тебе".into()),
+                None => {}
             }
         }
     }
