@@ -34,10 +34,15 @@ pub struct Listing {
     pub title: String,
 }
 
+/// Ages the site can filter by, and how to call them.
+const FRESH: [(&str, &str); 2] = [("3hours", "за 3 часа"), ("1hour", "за час")];
+
 #[derive(Clone, Debug, Default)]
 pub struct Found {
     pub id: String,
     pub total: u64,
+    /// Set if only lots listed lately were asked for, and says how lately.
+    pub fresh: Option<&'static str>,
     pub listings: Vec<Listing>,
 }
 
@@ -154,6 +159,8 @@ fn parse_rules(spec: &str) -> Vec<Rule> {
 pub struct Trade {
     pub lang: Lang,
     policies: HashMap<&'static str, Policy>,
+    /// Questions with more lots than the site sorts.
+    crowded: Vec<Value>,
 }
 
 impl Default for Trade {
@@ -171,6 +178,7 @@ impl Default for Trade {
         Self {
             lang: Lang::default(),
             policies,
+            crowded: vec![],
         }
     }
 }
@@ -180,6 +188,10 @@ struct SearchReply {
     id: String,
     #[serde(default)]
     total: u64,
+    /// There was so much that the site has not looked at everything: what it
+    /// returns is sorted by price, but cheaper lots may be missing.
+    #[serde(default)]
+    inexact: Option<bool>,
     #[serde(default)]
     result: Vec<String>,
 }
@@ -245,6 +257,53 @@ impl Trade {
             .unwrap_or_default())
     }
 
+    /// If there are too many lots for the site to sort them all, asks about the
+    /// latest ones only. Also says how late those are.
+    fn cheapest(
+        &mut self,
+        http: &Client,
+        league: &str,
+        body: &Value,
+    ) -> Result<(SearchReply, Option<&'static str>), Error> {
+        let partial = |r: &SearchReply| r.inexact == Some(true);
+        let mut all = None;
+        if !self.crowded.contains(body) {
+            let r = self.search(http, league, body)?;
+            if !partial(&r) {
+                return Ok((r, None));
+            }
+            all = Some(r);
+            // Remembered, so that a pause the site asks for now does not make
+            // the next try start from the beginning.
+            self.crowded.push(body.clone());
+            if self.crowded.len() > 50 {
+                self.crowded.remove(0);
+            }
+        }
+        let mut best = None;
+        for (age, words) in FRESH {
+            let r = match self.search(http, league, &lately(body, age)) {
+                Ok(r) => r,
+                Err(_) if best.is_some() => break,
+                Err(e) => return Err(e),
+            };
+            // Too few to tell a price: better the lots of a longer time.
+            if r.result.len() < PAGE {
+                break;
+            }
+            let enough = !partial(&r);
+            best = Some((r, Some(words)));
+            if enough {
+                break;
+            }
+        }
+        match (best, all) {
+            (Some(b), _) => Ok(b),
+            (None, Some(r)) => Ok((r, None)),
+            (None, None) => Ok((self.search(http, league, body)?, None)),
+        }
+    }
+
     /// Cheapest listings first; two pages are enough to see the price level.
     pub fn price_check(
         &mut self,
@@ -252,7 +311,7 @@ impl Trade {
         league: &str,
         body: &Value,
     ) -> Result<Found, Error> {
-        let r = self.search(http, league, body)?;
+        let (r, fresh) = self.cheapest(http, league, body)?;
         let mut listings = vec![];
         for page in r.result.chunks(PAGE).take(2) {
             match self.fetch(http, &r.id, page, false) {
@@ -264,6 +323,7 @@ impl Trade {
         Ok(Found {
             id: r.id,
             total: r.total,
+            fresh,
             listings,
         })
     }
@@ -286,9 +346,17 @@ impl Trade {
         Ok(Found {
             id: r.id,
             total: r.total,
+            fresh: None,
             listings,
         })
     }
+}
+
+/// The same question about lots listed not longer ago than `age`.
+fn lately(body: &Value, age: &str) -> Value {
+    let mut b = body.clone();
+    b["query"]["filters"]["trade_filters"]["filters"]["indexed"] = json!({"option": age});
+    b
 }
 
 fn site_message(body: &[u8]) -> Option<String> {
@@ -446,6 +514,29 @@ mod tests {
         );
         assert_eq!(p.hits.len(), 12);
         assert!(p.wait(t).is_zero());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_complete_is_noticed() {
+        let reply = |s: &str| serde_json::from_str::<SearchReply>(s).unwrap();
+        assert_eq!(
+            reply(r#"{"id":"a","total":10000,"inexact":true,"result":["x"]}"#).inexact,
+            Some(true)
+        );
+        assert_eq!(reply(r#"{"id":"a","inexact":null}"#).inexact, None);
+        assert_eq!(reply(r#"{"id":"a","total":7}"#).inexact, None);
+
+        // Everything else that was asked for stays.
+        let body = json!({"query": {"type": "X", "filters": {
+            "type_filters": {"filters": {"rarity": {"option": "normal"}}}}}, "sort": {"price": "asc"}});
+        let less = lately(&body, FRESH[0].0);
+        let f = &less["query"]["filters"];
+        assert_eq!(f["trade_filters"]["filters"]["indexed"]["option"], "3hours");
+        assert_eq!(f["type_filters"], body["query"]["filters"]["type_filters"]);
+        assert_eq!(
+            (&less["query"]["type"], &less["sort"]),
+            (&body["query"]["type"], &body["sort"])
+        );
     }
 
     #[test]

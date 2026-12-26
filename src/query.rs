@@ -68,7 +68,6 @@ pub fn relaxed(v: f64, percent: u32) -> f64 {
 impl Search {
     pub fn new(it: &Item, percent: u32) -> Self {
         let known = it.base_known.then(|| it.base.clone());
-        let gear = matches!(it.rarity, Rarity::Rare | Rarity::Magic | Rarity::Normal);
         let mut s = Self {
             name: None,
             base: known,
@@ -84,8 +83,14 @@ impl Search {
             if !it.unidentified {
                 s.name.clone_from(&it.name);
             }
-        } else if gear && it.ilvl.is_some() {
-            s.rarity = Some("nonunique");
+        } else if it.ilvl.is_some() {
+            // A plain tablet costs several times less than a rare one.
+            s.rarity = match it.rarity {
+                Rarity::Normal => Some("normal"),
+                Rarity::Magic => Some("magic"),
+                Rarity::Rare => Some("rare"),
+                _ => None,
+            };
         }
         if it.rarity == Rarity::Rare && s.category.is_some() && it.waystone_tier.is_none() {
             s.same_base = false;
@@ -239,6 +244,13 @@ impl Search {
 
     /// Ticks what usually makes the price; the rest stays one click away.
     fn choose_defaults(&mut self, it: &Item) {
+        // Charges left: a used tablet is worth less than a new one.
+        if it.category == Some("map.tablet") {
+            self.filters
+                .iter_mut()
+                .filter(|f| f.tag == Tag::Mod(Kind::Implicit))
+                .for_each(|f| f.on = true);
+        }
         if it.rarity == Rarity::Gem {
             self.filters
                 .iter_mut()

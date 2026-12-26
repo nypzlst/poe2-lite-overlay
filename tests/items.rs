@@ -220,3 +220,33 @@ fn the_english_game_is_read_too() {
     }
     assert_eq!(stone.mods.len(), 6);
 }
+
+/// Lots of one rarity only: rare tablets cost several times more than plain
+/// ones, and a used one less than a new one.
+#[test]
+fn a_plain_tablet_is_not_compared_with_rare_ones() {
+    let tablet = |rarity: &str| {
+        let text = format!(
+            "Класс предмета: Плитки\nРедкость: {rarity}\nПлитка Делириума\n--------\n\
+             Уровень предмета: 76\n--------\n{{ Собственное свойство }}\n\
+             Добавляет Зеркало Делириума на карту\nОсталось зарядов - 10\n"
+        );
+        let it = item::parse(&text, &db()).expect("tablet");
+        assert_eq!(it.category, Some("map.tablet"));
+        Search::new(&it, 90)
+    };
+    for (rarity, option) in [
+        ("Обычный", "normal"),
+        ("Волшебный", "magic"),
+        ("Редкий", "rare"),
+    ] {
+        let q = &tablet(rarity).body("securable")["query"];
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            option
+        );
+    }
+    let s = tablet("Обычный");
+    let on: Vec<_> = s.filters.iter().filter(|f| f.on).collect();
+    assert_eq!((on.len(), on[0].min), (1, Some(10.0)), "{:?}", s.filters);
+}

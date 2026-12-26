@@ -1136,7 +1136,9 @@ fn results(ui: &mut Ui, app: &App, look: &Look) {
             } else {
                 num(f.total as f64)
             };
-            ui.label(small(format!("Найдено: {total}")));
+            let fresh = f.fresh.map(|t| format!(" {t}, всего лотов слишком много"));
+            let fresh = fresh.unwrap_or_default();
+            ui.label(small(format!("Найдено: {total}{fresh}")));
         });
     scroll()
         .id_salt("listings")

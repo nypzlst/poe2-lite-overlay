@@ -515,6 +515,7 @@ fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
             id: "x".into(),
             total: 5,
             listings: (0..5).map(lot).collect(),
+            ..Found::default()
         })
     };
     let show = |s: &mut Shot, app: &mut App, i: usize, look: Look, name: &str| {
@@ -541,7 +542,11 @@ fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
     show(s, app, 4, price(60.0), "4m-verdict-sell");
     show(s, app, 1, price(1.0), "4n-verdict-junk");
     show(s, app, 0, Look::Idle, "4o-verdict-idle");
-    show(s, app, 9, price(1.0), "4q-verdict-flask");
+    let mut many = price(38.0);
+    if let Look::Done(f) = &mut many {
+        (f.total, f.fresh) = (5452, Some("за 3 часа"));
+    }
+    show(s, app, 9, many, "4q-verdict-flask");
     app.put_on("Flask1");
     show(s, app, 11, price(1.0), "4r-verdict-charm");
     app.put_on("Charm1");
