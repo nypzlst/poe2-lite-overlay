@@ -388,8 +388,9 @@ pub struct Income {
     pub exalted: f64,
     /// Of this session, between the two counts.
     pub seconds: u64,
-    /// Time of the first count if that was before this session.
-    pub since: Option<u64>,
+    /// Times of the oldest and the latest count the tabs are compared with,
+    /// if the oldest was before this session.
+    pub since: Option<(u64, u64)>,
     /// There was play before this session that nobody has counted.
     unseen: bool,
     /// `(currency id, change, worth in exalted)`, the most valuable first.
@@ -423,6 +424,12 @@ impl Income {
             unseen: false,
             parts,
         }
+    }
+
+    /// What has come and what has gone, both positive.
+    pub fn both_ways(&self) -> (f64, f64) {
+        let sum = |sign: f64| -> f64 { self.parts.iter().map(|p| (p.2 * sign).max(0.0)).sum() };
+        (sum(1.0), sum(-1.0))
     }
 
     /// Meaningless for a few minutes, so only after ten.
@@ -565,6 +572,7 @@ impl Session {
     /// time is not an income.
     pub fn income(&self, tabs: &[Counted], rates: &Rates) -> Option<Income> {
         let mut sum: Option<(Shot, Shot)> = None;
+        let mut latest = 0;
         for t in tabs {
             let Some((_, base)) = self.bases.iter().find(|(id, _)| *id == t.id) else {
                 continue;
@@ -573,6 +581,7 @@ impl Session {
                 continue;
             }
             let now = t.shot();
+            latest = base.time.max(latest);
             match &mut sum {
                 None => sum = Some((base.clone(), now)),
                 Some((a, b)) => {
@@ -587,7 +596,7 @@ impl Session {
         let mut i = Income::between(&a, &b, rates);
         let (from, start) = (local(a.time), self.start());
         if from < start {
-            i.since = Some(a.time);
+            i.since = Some((a.time, latest));
             i.seconds = local(b.time).saturating_sub(start);
             i.unseen = self.unseen(from) > 600;
         }
@@ -790,6 +799,7 @@ mod tests {
         s.corrected(1, &second.shot());
         let i = s.income(std::slice::from_ref(&second), &rates).unwrap();
         assert_eq!(i.exalted, 80.0);
+        assert_eq!(i.both_ways(), (100.0, 20.0));
         assert_eq!(i.per_hour(), Some(160.0));
         let parts: Vec<_> = i.parts.iter().map(|p| (&*p.0, p.1)).collect();
         assert_eq!(parts, [("divine", 1), ("chaos", -4), ("aug", -3)]);
@@ -830,7 +840,7 @@ mod tests {
         // The game was closed right after the count.
         let s = session(now - 10 * hour + 60);
         let i = s.income(std::slice::from_ref(&new), &rates).unwrap();
-        assert_eq!((i.exalted, i.since), (53.0, Some(old.time)));
+        assert_eq!((i.exalted, i.since), (53.0, Some((old.time, old.time))));
         assert_eq!((i.seconds, i.per_hour()), (hour, Some(53.0)));
         // Two more hours of play that were not counted: no idea how fast.
         let s = session(now - 8 * hour);
@@ -843,7 +853,13 @@ mod tests {
         s.log.start = Some(local(now - hour));
         let later = tab(1, now + 60, &[("chaos", 21), ("exalted", 34)]);
         s.counted(1, &later.shot(), Some(new.shot()));
-        assert_eq!(s.income(&[later], &rates).unwrap().exalted, 67.0);
+        let i = s.income(std::slice::from_ref(&later), &rates).unwrap();
+        assert_eq!(i.exalted, 67.0);
+        // Tabs may have been counted at different times.
+        let other = tab(2, now + 90, &[("exalted", 5)]);
+        s.counted(2, &other.shot(), Some(tab(2, now - 60, &[]).shot()));
+        let i = s.income(&[later, other], &rates).unwrap();
+        assert_eq!((i.exalted, i.since), (72.0, Some((old.time, now - 60))));
         // A new session starts from there.
         s.log.start = Some(local(now + 5 * hour));
         let last = tab(1, now + 6 * hour, &[("chaos", 22), ("exalted", 34)]);

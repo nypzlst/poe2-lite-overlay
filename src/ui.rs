@@ -214,6 +214,11 @@ fn unit(ex: f64, app: &App) -> &'static str {
     app.cfg.unit.of(ex, &app.rates).0
 }
 
+/// For sums of what the player has, see `Unit::for_total`.
+fn total_unit(ex: f64, app: &App) -> Unit {
+    app.cfg.unit.for_total(ex, &app.rates)
+}
+
 /// Where icons come from: the paths and the pictures themselves.
 #[derive(Clone, Copy)]
 struct Art<'a>(&'a Icons, Option<&'a Db>);
@@ -1207,15 +1212,17 @@ fn stash(ui: &mut Ui, app: &mut App) {
     let r = &app.rates;
     let total = app.stash.total(r);
     ui.horizontal(|ui| {
-        icon(ui, app.art(), unit(total, app), 32.0);
-        ui.label(strong(money(total, r, app.cfg.unit), 28.0).color(GOLD));
+        let u = total_unit(total, app);
+        icon(ui, app.art(), u.of(total, r).0, 32.0);
+        ui.label(strong(money(total, r, u), 28.0).color(GOLD));
     });
-    let line = also(total, r, app.cfg.unit);
+    let line = also(total, r, total_unit(total, app));
     if !line.is_empty() {
         ui.label(small(line));
     }
     if let Some((d, since)) = app.stash.change() {
-        let d = signed(d * r.exalted_per_divine, r, app.cfg.unit);
+        let d = d * r.exalted_per_divine;
+        let d = signed(d, r, total_unit(d, app));
         ui.label(small(format!("{d} с {}", short_date(since))));
     }
     if app.rates_busy {
@@ -1372,7 +1379,10 @@ fn arrow(ui: &mut Ui, open: bool, color: Color32) {
 
 fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
     let some = !app.stash.tabs.is_empty();
-    let sum = some.then(|| money(app.stash.tabs_total(&app.rates), &app.rates, app.cfg.unit));
+    let sum = some.then(|| {
+        let ex = app.stash.tabs_total(&app.rates);
+        money(ex, &app.rates, total_unit(ex, app))
+    });
     section(ui, "Валюта по вкладкам", sum);
     let hint = app.cfg.snapshot.label();
     ui.label(small(if some {
@@ -1398,8 +1408,9 @@ fn counted_tabs(ui: &mut Ui, app: &mut App) -> bool {
             if x.on_hover_text("Убрать вкладку из подсчёта").clicked() {
                 forget = Some(t.id);
             }
+            let total = t.total(&app.rates);
             ui.label(strong(
-                money(t.total(&app.rates), &app.rates, app.cfg.unit),
+                money(total, &app.rates, total_unit(total, app)),
                 13.0,
             ));
             ui.with_layout(ltr(), |ui| {
@@ -1511,7 +1522,10 @@ fn kept_items(ui: &mut Ui, app: &mut App) -> bool {
     section(
         ui,
         "Отдельные вещи",
-        some.then(|| money(app.stash.items_total(&app.rates), &app.rates, app.cfg.unit)),
+        some.then(|| {
+            let ex = app.stash.items_total(&app.rates);
+            money(ex, &app.rates, total_unit(ex, app))
+        }),
     );
     ui.label(small(format!(
         "Навести на предмет и нажать {}",
@@ -1597,7 +1611,7 @@ fn lots(ui: &mut Ui, app: &mut App) {
             .iter()
             .filter_map(|l| Some(app.rates.exalted(&l.currency)? * l.amount))
             .sum();
-        ui.label(strong(money(sum, &app.rates, app.cfg.unit), 16.0).color(GOLD));
+        ui.label(strong(money(sum, &app.rates, total_unit(sum, app)), 16.0).color(GOLD));
         let mut t = format!("Вещей с ценой: {}", f.listings.len());
         if f.total as usize > f.listings.len() {
             t += &format!(" (сайт показал не все {})", f.total);
@@ -2281,21 +2295,32 @@ fn income(ui: &mut Ui, app: &App) {
     };
     let color = if i.exalted < 0.0 { BAD } else { GOLD };
     ui.horizontal(|ui| {
-        icon(ui, app.art(), unit(i.exalted, app), 32.0);
-        ui.label(strong(signed(i.exalted, &app.rates, app.cfg.unit), 28.0).color(color));
+        let u = total_unit(i.exalted, app);
+        icon(ui, app.art(), u.of(i.exalted, &app.rates).0, 32.0);
+        ui.label(strong(signed(i.exalted, &app.rates, u), 28.0).color(color));
         if let Some(h) = i.per_hour() {
-            ui.label(strong(
-                format!("{} в час", signed(h, &app.rates, app.cfg.unit)),
-                15.0,
-            ));
+            let h = signed(h, &app.rates, total_unit(h, app));
+            ui.label(strong(format!("{h} в час"), 15.0));
         }
     });
-    let other = also(i.exalted, &app.rates, app.cfg.unit);
+    let other = also(i.exalted, &app.rates, total_unit(i.exalted, app));
     if !other.is_empty() {
         ui.label(small(other));
     }
+    // Spending is not a bad session.
+    let (came, went) = i.both_ways();
+    if came > 0.0 && went > 0.0 {
+        let sum = |ex: f64| money(ex, &app.rates, total_unit(ex, app));
+        ui.label(format!("Пришло {}, ушло {}", sum(came), sum(went)));
+    }
     ui.label(small(match i.since {
-        Some(t) => format!("С прошлого подсчёта, {}. Обновить: {key}.", moment(t)),
+        Some((a, b)) if b.saturating_sub(a) < 600 => {
+            format!("С прошлого подсчёта, {}. Обновить: {key}.", moment(a))
+        }
+        Some((a, _)) => format!(
+            "Каждая вкладка сравнивается со своим прошлым подсчётом, самый ранний {}. Обновить: {key}.",
+            moment(a)
+        ),
         None => format!(
             "По вкладкам, посчитанным дважды, за {}. Обновить: {key}.",
             span(i.seconds)
@@ -2308,7 +2333,11 @@ fn changes(ui: &mut Ui, app: &App, i: &Income) {
     const SHOW: usize = 6;
     for (id, n, worth) in i.parts.iter().take(SHOW) {
         row(ui, 20.0, rtl(), |ui| {
-            cell(ui, 84.0, small(signed(*worth, &app.rates, app.cfg.unit)));
+            cell(
+                ui,
+                84.0,
+                small(signed(*worth, &app.rates, total_unit(*worth, app))),
+            );
             let color = if *n > 0 { GOOD } else { BAD };
             let count = RichText::new(format!("{n:+}")).size(13.0).color(color);
             cell(ui, 44.0, count);
@@ -2666,6 +2695,10 @@ mod tests {
         assert_eq!(money(700.0, &r, Unit::Exalted), "700 возв.");
         assert_eq!(also(700.0, &r, Unit::Auto), "700 возв.  ·  50 хаосов");
         assert_eq!(also(1.0, &r, Unit::Auto), "");
+        let total = |ex: f64| money(ex, &r, Unit::Auto.for_total(ex, &r));
+        assert_eq!(total(-17.5), "-1,25 хаоса");
+        assert_eq!(total(700.0), "2 бож.");
+        assert_eq!(Unit::Exalted.for_total(700.0, &r), Unit::Exalted);
         // Not loaded yet.
         let none = Rates::default();
         assert_eq!(money(700.0, &none, Unit::Divine), "700 возв.");

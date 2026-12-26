@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::http::{Client, encode};
+use crate::store;
 use crate::trade::now;
 
 pub const HOST: &str = "poe.ninja";
@@ -59,6 +60,15 @@ pub enum Unit {
 
 impl Unit {
     pub const ALL: [Self; 4] = [Self::Auto, Self::Exalted, Self::Chaos, Self::Divine];
+
+    /// For what the player owns or has earned: left to itself, the program
+    /// counts that in chaos orbs, while cheap things are priced in exalted.
+    pub fn for_total(self, ex: f64, rates: &Rates) -> Self {
+        match self {
+            Self::Auto if ex.abs() < rates.exalted_per_divine => Self::Chaos,
+            u => u,
+        }
+    }
 
     /// Trade id of the currency for this sum and its price in exalted orbs.
     pub fn of(self, ex: f64, rates: &Rates) -> (&'static str, f64) {
@@ -147,6 +157,13 @@ impl Rates {
         } else {
             Err(problem.unwrap_or_else(|| "poe.ninja пока не знает цен этой лиги".into()))
         }
+    }
+
+    /// The rates of the last time, which an older version may have saved.
+    pub fn cached() -> Self {
+        let mut r: Self = store::load_cached("rates.json").unwrap_or_default();
+        r.cap_shards();
+        r
     }
 
     /// Hardly anyone trades shards, so their rates are off by several times.

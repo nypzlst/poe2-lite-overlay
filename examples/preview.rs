@@ -596,6 +596,7 @@ fn session(s: &mut Shot, app: &mut App) {
     for (_, b) in &mut app.session.bases {
         b.time -= 40 * 86_400;
     }
+    app.session.bases[0].1.time += 5000;
     s.save(app, "5c2-session-since");
     if let Ok(dir) = std::env::var("GAME_DIR") {
         app.cfg.game_dir = dir;
