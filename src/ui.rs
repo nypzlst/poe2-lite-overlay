@@ -756,10 +756,20 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
             let of = a.have.len() + a.miss.len();
             match &a.unique {
                 _ if !a.wanted.is_empty() => why.push(format!("По гайду: {}", a.wanted.join(", "))),
-                Some(_) if a.answer != Answer::No => why.push("Эта вещь есть в гайде".into()),
                 Some(u)
-                    if a.worn.as_ref().is_some_and(|w| w.0 == *u)
-                        && c.item.name.as_ref() == Some(u) =>
+                    if a.answer != Answer::No
+                        && c.item.name.as_deref().is_some_and(|name| {
+                            crate::text::name_key(name) == crate::text::name_key(u)
+                        }) =>
+                {
+                    why.push("Эта вещь есть в гайде".into());
+                }
+                Some(u)
+                    if a.worn.as_ref().is_some_and(|w| {
+                        crate::text::name_key(&w.0) == crate::text::name_key(u)
+                    }) && c.item.name.as_deref().is_some_and(|name| {
+                        crate::text::name_key(name) == crate::text::name_key(u)
+                    }) =>
                 {
                     why.push("Такая же уже на тебе, сравни числа".into());
                 }
@@ -1810,15 +1820,16 @@ fn recorded(ui: &mut Ui, app: &mut App) {
 /// Search strings are worth keeping: the list changes far less often than
 /// the window is drawn.
 fn searches(ui: &Ui, list: &[Danger], lang: Lang) -> Option<(String, String)> {
-    type Kept = (Vec<Danger>, Option<(String, String)>);
+    type Kept = (Lang, Vec<Danger>, Option<(String, String)>);
     let id = ui.id().with("searches");
-    if let Some((l, s)) = ui.data(|d| d.get_temp::<Kept>(id))
+    if let Some((k, l, s)) = ui.data(|d| d.get_temp::<Kept>(id))
+        && k == lang
         && l == list
     {
         return s;
     }
     let s = maps::search(list, true, lang).zip(maps::search(list, false, lang));
-    ui.data_mut(|d| d.insert_temp::<Kept>(id, (list.to_vec(), s.clone())));
+    ui.data_mut(|d| d.insert_temp::<Kept>(id, (lang, list.to_vec(), s.clone())));
     s
 }
 

@@ -152,7 +152,10 @@ impl Rates {
             }
         }
         out.cap_shards();
-        if out.divine.contains_key("chaos") && out.exalted_per_divine > 0.0 {
+        if out.divine.contains_key("chaos")
+            && out.exalted_per_divine.is_finite()
+            && out.exalted_per_divine > 0.0
+        {
             Ok(out)
         } else {
             Err(problem.unwrap_or_else(|| "poe.ninja пока не знает цен этой лиги".into()))
@@ -182,14 +185,33 @@ impl Rates {
         let per_divine = if p.core.primary == "divine" {
             1.0
         } else {
-            p.core.rates.get("divine").copied().unwrap_or(0.0)
+            match p
+                .core
+                .rates
+                .get("divine")
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                Some(v) => v,
+                None => return,
+            }
         };
+        if !p.core.primary.is_empty() && p.core.primary != "divine" {
+            self.divine.insert(p.core.primary, per_divine);
+        }
         for l in p.lines {
-            if let Some(v) = l.value.filter(|v| *v > 0.0) {
-                self.divine.insert(l.id, v * per_divine);
+            if let Some(v) = l.value.filter(|v| v.is_finite() && *v > 0.0) {
+                let in_div = v * per_divine;
+                if in_div.is_finite() && in_div > 0.0 {
+                    self.divine.insert(l.id, in_div);
+                }
             }
         }
-        if let Some(d) = self.divine.get("exalted") {
+        if let Some(&d) = self
+            .divine
+            .get("exalted")
+            .filter(|d| d.is_finite() && **d > 0.0)
+        {
             self.exalted_per_divine = 1.0 / d;
         }
         self.divine.entry("divine".into()).or_insert(1.0);
@@ -233,5 +255,32 @@ mod tests {
         // Cheaper than that is fine, and without the orb nothing is known.
         assert_eq!(r.divine["chance-shard"], 0.004);
         assert_eq!(r.divine["regal-shard"], 0.002);
+    }
+
+    #[test]
+    fn non_divine_primary_and_missing_divine_rate_are_handled_safely() {
+        // Missing divine rate for a non-divine primary must not produce inf/NaN.
+        let bad: Page = serde_json::from_str(
+            r#"{"core":{"rates":{},"primary":"exalted"},
+                "lines":[{"id":"chaos","primaryValue":10.0}]}"#,
+        )
+        .unwrap();
+        let mut r = Rates::default();
+        r.add(bad);
+        assert_eq!(r.exalted_per_divine, 0.0);
+        assert!(r.divine.is_empty());
+
+        // Valid exalted-primary response inserts exalted itself and converts properly.
+        let ex: Page = serde_json::from_str(
+            r#"{"core":{"rates":{"divine":0.005},"primary":"exalted"},
+                "lines":[{"id":"chaos","primaryValue":10.0}]}"#,
+        )
+        .unwrap();
+        let mut r = Rates::default();
+        r.add(ex);
+        assert!((r.exalted_per_divine - 200.0).abs() < 0.01);
+        assert!((r.exalted("exalted").unwrap() - 1.0).abs() < 0.001);
+        assert!((r.exalted("chaos").unwrap() - 10.0).abs() < 0.01);
+        assert!((r.exalted("divine").unwrap() - 200.0).abs() < 0.01);
     }
 }

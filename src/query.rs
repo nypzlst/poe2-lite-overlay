@@ -135,14 +135,21 @@ impl Search {
         self.property(EQ, "dps", "Урон в секунду", total, p);
         self.property(EQ, "pdps", "Физический урон в секунду", it.phys_dps, p);
         self.property(EQ, "edps", "Стихийный урон в секунду", it.ele_dps, p);
+        let has_dps = it.phys_dps.is_some() || it.ele_dps.is_some();
         self.property(
             EQ,
             "crit",
             "Шанс крит. попадания",
-            it.phys_dps.and(it.crit),
+            has_dps.then_some(()).and(it.crit),
             p,
         );
-        self.property(EQ, "aps", "Атак в секунду", it.phys_dps.and(it.aps), p);
+        self.property(
+            EQ,
+            "aps",
+            "Атак в секунду",
+            has_dps.then_some(()).and(it.aps),
+            p,
+        );
         self.property(EQ, "ar", "Броня", it.armour, p);
         self.property(EQ, "ev", "Уклонение", it.evasion, p);
         self.property(EQ, "es", "Энергетический щит", it.energy_shield, p);
@@ -186,27 +193,27 @@ impl Search {
         if it.rarity != Rarity::Rare {
             return;
         }
-        let sum = |words: &[&str]| -> (f64, usize) {
+        let sum = |keys: &[&str]| -> (f64, usize) {
             it.mods
                 .iter()
                 .filter(|m| {
-                    let t = m.text.to_lowercase();
-                    words.iter().any(|w| t.ends_with(w))
+                    let k = crate::text::parse_line(&m.text).key;
+                    keys.iter().any(|w| k == *w)
                 })
                 .filter_map(|m| m.stat.as_ref()?.value)
                 .fold((0.0, 0), |(s, n), v| (s + v, n + 1))
         };
         let (single, n1) = sum(&[
-            "к сопротивлению огню",
-            "к сопротивлению холоду",
-            "к сопротивлению молнии",
-            "to fire resistance",
-            "to cold resistance",
-            "to lightning resistance",
+            "#% к сопротивлению огню",
+            "#% к сопротивлению холоду",
+            "#% к сопротивлению молнии",
+            "#% to fire resistance",
+            "#% to cold resistance",
+            "#% to lightning resistance",
         ]);
         let (all, n2) = sum(&[
-            "к сопротивлению всем стихиям",
-            "to all elemental resistances",
+            "#% к сопротивлению всем стихиям",
+            "#% to all elemental resistances",
         ]);
         let total = single + all * 3.0;
         // With a single line the plain stat says the same thing.
@@ -412,5 +419,65 @@ fn score(f: &Filter, armour: bool, martial: bool, has_total: bool) -> Option<u32
             f.tier.map(|t| if t <= 3 { 4 + t } else { WEAK + t })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::{Mod, Rarity};
+    use crate::statdb::{Kind, StatMatch};
+
+    #[test]
+    fn pure_elemental_weapon_keeps_crit_and_aps() {
+        let it = Item {
+            rarity: Rarity::Rare,
+            base: "Crackling Quarterstaff".into(),
+            ele_dps: Some(420.0),
+            crit: Some(11.5),
+            aps: Some(1.6),
+            ..Item::default()
+        };
+        let s = Search::new(&it, 90);
+        let props: Vec<&str> = s
+            .filters
+            .iter()
+            .filter_map(|f| match &f.target {
+                Target::Property(_, key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert!(props.contains(&"crit"), "{props:?}");
+        assert!(props.contains(&"aps"), "{props:?}");
+    }
+
+    #[test]
+    fn minion_resistance_is_not_folded_into_player_total() {
+        let mk = |text: &str, value: f64| Mod {
+            kind: Kind::Explicit,
+            affix: None,
+            text: text.into(),
+            tier: None,
+            stat: Some(StatMatch {
+                ids: vec!["explicit.x".into()],
+                value: Some(value),
+                range: None,
+            }),
+        };
+        let it = Item {
+            rarity: Rarity::Rare,
+            mods: vec![
+                mk("+30% к сопротивлению огню", 30.0),
+                mk("Приспешники имеют +25% к сопротивлению всем стихиям", 25.0),
+                mk("Minions have +20% to all Elemental Resistances", 20.0),
+                mk("Bonded: +15% to Fire Resistance", 15.0),
+            ],
+            ..Item::default()
+        };
+        let s = Search::new(&it, 90);
+        assert!(
+            !s.filters.iter().any(|f| f.tag == Tag::Total),
+            "only one player resistance line should not create a total filter"
+        );
     }
 }

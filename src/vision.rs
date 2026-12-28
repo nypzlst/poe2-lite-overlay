@@ -81,14 +81,17 @@ impl Picture {
 
     /// Reads what `store::save_picture` has written.
     pub fn from_bmp(b: &[u8]) -> Option<Self> {
-        let n = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
-        let (from, w, h) = (n(10)? as usize, n(18)?, n(22)?);
+        let i = |o: usize| Some(i32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+        let u = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+        let (from, w, h) = (u(10)? as usize, i(18)?, i(22)?);
         // Only its own kind: 32 bits, rows from top to bottom.
         if !b.starts_with(b"BM") || b.get(28)? != &32 || w <= 0 || h >= 0 {
             return None;
         }
         let (width, height) = (w as usize, h.unsigned_abs() as usize);
-        let data = b.get(from..from + width * height * 4)?;
+        let bytes = width.checked_mul(height)?.checked_mul(4)?;
+        let end = from.checked_add(bytes)?;
+        let data = b.get(from..end)?;
         Some(Self {
             width,
             height,
@@ -621,5 +624,22 @@ pub mod tests {
                 assert_eq!(locate(&other, 0), None, "other{i}");
             }
         }
+    }
+
+    #[test]
+    fn malformed_bmp_dimensions_do_not_overflow() {
+        let mut b = vec![0u8; 64];
+        b[0..2].copy_from_slice(b"BM");
+        b[10..14].copy_from_slice(&54u32.to_le_bytes());
+        b[18..22].copy_from_slice(&0x4000_0000i32.to_le_bytes());
+        b[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+        b[28] = 32;
+        assert!(Picture::from_bmp(&b).is_none());
+
+        // Unsigned offset with bit 31 set must also return None.
+        b[10..14].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        b[18..22].copy_from_slice(&1i32.to_le_bytes());
+        b[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(Picture::from_bmp(&b).is_none());
     }
 }

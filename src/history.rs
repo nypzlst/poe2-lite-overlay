@@ -113,7 +113,8 @@ impl History {
     /// `current` is somewhere in the middle of it.
     fn current(&mut self, current: u64) -> Option<&mut Past> {
         let p = self.sessions.iter_mut().rfind(|p| p.start <= current)?;
-        (p.start == current || p.start + p.played + BREAK >= current).then_some(p)
+        (p.start == current || p.start.saturating_add(p.played).saturating_add(BREAK) >= current)
+            .then_some(p)
     }
 }
 

@@ -386,3 +386,28 @@ fn unidentified_things_get_no_advice() {
         None
     );
 }
+
+#[test]
+fn worn_items_in_unique_and_silent_slots_report_on() {
+    let mut p = Player::new();
+    // Ring1 wants a unique ("Blackheart"), Ring2 wants a rare. Wearing a rare
+    // ring in Ring1 must still report Answer::On when inspecting that worn ring.
+    let temp = rare(&p.db, "Rings", "Iron Ring", &["+20 to Strength"]);
+    p.wears("Ring1", &temp);
+    let a = p.ask(&temp);
+    assert_eq!((a.answer, a.place.as_str()), (Answer::On, "Ring1"));
+
+    // Belt1 is absent from the guide; wearing a belt there still reports Answer::On.
+    let belt = rare(&p.db, "Belts", "Ornate Belt", &["+100 to maximum Life"]);
+    p.wears("Belt1", &belt);
+    let a = p.ask(&belt);
+    assert_eq!((a.answer, a.place.as_str()), (Answer::On, "Belt1"));
+
+    // A slot whose numbered guide mods are unrecognizable must not return Answer::Maybe.
+    let v = json!({"name": "G", "skills": [], "passives": [], "inventory_slots": [{
+        "inventory_id": "Belt1", "additional_text": "Ornate Belt\n1. Totally unknown shorthand mod"}]});
+    let g = Guide::parse(&v.to_string()).unwrap();
+    let other_belt = rare(&p.db, "Belts", "Ornate Belt", &["+100 to maximum Life"]);
+    let a = wear::advise(&other_belt, &g, &Wardrobe::default(), &p.names, &p.db).unwrap();
+    assert_eq!(a.answer, Answer::Silent);
+}

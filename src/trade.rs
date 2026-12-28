@@ -129,7 +129,8 @@ impl Policy {
                 }
                 shorter = rule.period;
                 if ban > 0 {
-                    self.blocked = Some(now + Duration::from_secs(ban));
+                    let until = now + Duration::from_secs(ban);
+                    self.blocked = Some(self.blocked.map_or(until, |b| b.max(until)));
                 }
             }
             self.hits.make_contiguous().sort_unstable();
@@ -138,7 +139,8 @@ impl Policy {
             let s = header("retry-after")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60);
-            self.blocked = Some(now + Duration::from_secs(s));
+            let until = now + Duration::from_secs(s);
+            self.blocked = Some(self.blocked.map_or(until, |b| b.max(until)));
         }
     }
 }
@@ -557,5 +559,23 @@ mod tests {
         ];
         assert_eq!(typical(&v, |_| Some(1.0)), Some((10.0, 3)));
         assert_eq!(typical(&v, |_| None), None);
+    }
+
+    #[test]
+    fn rate_limit_ban_keeps_longest_duration() {
+        let mut p = Policy::new("5:10:60,15:60:300");
+        let t = Instant::now();
+        p.learn(
+            &Response {
+                status: 429,
+                headers: HashMap::from([
+                    ("x-rate-limit-ip".into(), "5:10:60,15:60:300".into()),
+                    ("x-rate-limit-ip-state".into(), "5:10:600,1:60:30".into()),
+                ]),
+                body: vec![],
+            },
+            t,
+        );
+        assert_eq!(p.wait(t), Duration::from_secs(600));
     }
 }

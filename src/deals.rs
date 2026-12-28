@@ -277,7 +277,10 @@ impl Deals {
                 self.error = None;
                 for l in text.lines() {
                     // The log has the player's own time, just like `now`.
-                    let at = l.get(..19).and_then(seconds).unwrap_or(now).min(now);
+                    let Some(at) = l.get(..19).and_then(seconds) else {
+                        continue;
+                    };
+                    let at = at.min(now);
                     if now - at < PATIENCE {
                         changed |= self.line(l, at);
                     }
@@ -719,5 +722,19 @@ mod tests {
         assert!(d.list.is_empty());
         fs::remove_dir_all(&dir).unwrap();
         assert!(!d.refresh(&game, sent) && d.error.is_some());
+    }
+
+    #[test]
+    fn truncated_line_without_timestamp_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("poe2lo-deals-trunc-{}", std::process::id()));
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let file = dir.join("logs/Client.txt");
+        let truncated = format!("123456 cff0716d [INFO Client 9000] {BUYER}\r\n");
+        fs::write(&file, truncated).unwrap();
+        let mut d = Deals::default();
+        let now = seconds("2026/12/25 18:00:00").unwrap();
+        assert!(!d.refresh(dir.to_str().unwrap(), now));
+        assert!(d.list.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -260,16 +260,24 @@ impl Db {
 
     fn find_similar(&self, k: Kind, cat: Option<&str>, l: &Line) -> Option<StatMatch> {
         let found = self.by_stem.get(&text::stem(&l.key))?;
-        let ranked = found
+        let ranked: Vec<_> = found
             .iter()
-            .filter(|&&n| self.stats[n as usize].kind == k)
-            .map(|&n| (text::distance(&self.stats[n as usize].key, &l.key), n));
-        let best = ranked.clone().map(|(d, _)| d).min()?;
+            .copied()
+            .filter(|&n| {
+                let s = &self.stats[n as usize];
+                s.kind == k && constants_agree(&s.slots, &l.rolls)
+            })
+            .map(|n| (text::distance(&self.stats[n as usize].key, &l.key), n))
+            .collect();
+        let best = ranked.iter().map(|&(d, _)| d).min()?;
         if best * 5 > l.key.chars().count() {
             return None;
         }
         self.pick(
-            ranked.filter(|&(d, _)| d == best).map(|(_, n)| n),
+            ranked
+                .into_iter()
+                .filter(|&(d, _)| d == best)
+                .map(|(_, n)| n),
             k,
             cat,
             l,
@@ -384,8 +392,28 @@ fn note_rank(s: &Stat, cat: Option<&str>) -> u8 {
         Some("Jewellery") => cat.starts_with("accessory."),
         Some("Jewel") => cat == "jewel",
         Some("Charm") => cat == "flask.charm",
-        Some("Flask") => cat.starts_with("flask."),
+        Some("Flask") => cat.starts_with("flask.") && cat != "flask.charm",
         Some(_) => return 1,
     };
     if fits { 0 } else { 2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flask_note_does_not_match_charms() {
+        let mk = |note| Stat {
+            id: "x".into(),
+            kind: Kind::Explicit,
+            key: "#% increased charges gained".into(),
+            slots: vec![None],
+            note,
+        };
+        assert_eq!(note_rank(&mk(Some("Flask")), Some("flask.life")), 0);
+        assert_eq!(note_rank(&mk(Some("Flask")), Some("flask.charm")), 2);
+        assert_eq!(note_rank(&mk(Some("Charm")), Some("flask.charm")), 0);
+        assert_eq!(note_rank(&mk(None), Some("flask.charm")), 1);
+    }
 }

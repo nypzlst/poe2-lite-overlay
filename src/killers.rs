@@ -139,10 +139,12 @@ impl Diary {
                 .iter_mut()
                 .find(|p| p.id == r.id && p.seed == r.seed);
             if let Some(p) = known {
-                p.time = p.time.max(r.time);
-                if (p.now, p.deaths) != (r.now, p.deaths.max(r.deaths)) || p.name != r.name {
+                let time = p.time.max(r.time);
+                let deaths = p.deaths.max(r.deaths);
+                if time != p.time || (p.now, p.deaths) != (r.now, deaths) || p.name != r.name {
+                    p.time = time;
                     p.now = r.now;
-                    p.deaths = p.deaths.max(r.deaths);
+                    p.deaths = deaths;
                     p.name = r.name;
                     changed = true;
                 }
@@ -571,6 +573,24 @@ mod tests {
         d.follow(vec![run(1, 1100, 900, 79, 1)]);
         assert_eq!(titles(&d), [Some("Путевой камень")]);
         assert_eq!(d.verdict().maps, 0);
+    }
+
+    #[test]
+    fn reentered_map_crossing_short_updates_verdict() {
+        let mut d = Diary::default();
+        d.check(stone(1000, "А", 79));
+        // Left early (< SHORT) without dying: not a lesson yet.
+        assert!(d.follow(vec![MapRun {
+            time: SHORT - 1,
+            ..run(1, 1100, 900, 79, 0)
+        }]));
+        assert_eq!(d.verdict().maps, 0);
+        // Re-entered via portal and cleared (>= SHORT) without dying: must invalidate cache.
+        assert!(d.follow(vec![MapRun {
+            time: SHORT + 60,
+            ..run(1, 1100, 900, 79, 0)
+        }]));
+        assert_eq!(d.verdict().maps, 1);
     }
 
     #[test]

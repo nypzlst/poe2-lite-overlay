@@ -90,7 +90,7 @@ impl Log {
         let Some(stamp) = line.get(..19).filter(|s| stamped(s)) else {
             return;
         };
-        if line.contains("LOG FILE OPENING") {
+        if !line.contains("] ") && line.contains("LOG FILE OPENING") {
             self.opened(stamp);
         }
         stamp.clone_into(&mut self.last);
@@ -126,7 +126,7 @@ impl Log {
             return;
         }
         if let (Some(start), Some(last), true) = (self.start, last, self.whole) {
-            self.earlier.push((start, last));
+            self.earlier.push((start, last.max(start)));
         }
         (self.start, self.before, self.whole) = (Some(now), last, true);
     }
@@ -282,7 +282,7 @@ impl Log {
     fn between(&self, start: u64, end: u64, now: u64) -> Stats {
         let mut s = Stats {
             start,
-            total: end - start,
+            total: end.saturating_sub(start),
             ..Stats::default()
         };
         let mut seeds: Vec<(&str, &str)> = vec![];
@@ -432,9 +432,12 @@ pub struct Income {
 impl Income {
     /// Both counts use today's rates, so a moving market is not an income.
     fn between(a: &Shot, b: &Shot, rates: &Rates) -> Self {
-        let count = |s: &Shot, id: &str| {
-            let found = s.counts.iter().find(|(i, _)| i == id);
-            found.map_or(0, |(_, n)| i64::from(*n))
+        let count = |s: &Shot, id: &str| -> i64 {
+            s.counts
+                .iter()
+                .filter(|(i, _)| i == id)
+                .map(|(_, n)| i64::from(*n))
+                .sum()
         };
         let mut ids: Vec<&String> = a.counts.iter().chain(&b.counts).map(|(i, _)| i).collect();
         ids.sort();
@@ -523,6 +526,10 @@ impl Session {
             self.log = Log::default();
         }
         let from = self.offset.max(len.saturating_sub(TAIL));
+        if from > self.offset {
+            // Skipped unread log bytes: drop stale open visits and bounds.
+            self.log = Log::default();
+        }
         f.seek(SeekFrom::Start(from))?;
         let mut buf = Vec::with_capacity((len - from) as usize);
         f.take(TAIL).read_to_end(&mut buf)?;
@@ -969,5 +976,44 @@ mod tests {
         s.read = None;
         s.refresh(dir.to_str().unwrap());
         assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn clock_rollback_chat_opening_and_duplicate_piles_are_handled() {
+        // 1. Clock rollback during a session does not underflow.
+        let mut l = Log::default();
+        l.line("2026/12/25 02:30:00 ***** LOG FILE OPENING *****");
+        l.line("2026/12/25 01:45:00 1 a [INFO Client 1] Generating level 65 area \"Hideout\" with seed 1");
+        l.line("2026/12/25 05:00:00 ***** LOG FILE OPENING *****");
+        let sessions = l.sessions(&[], seconds("2026/12/25 05:10:00").unwrap());
+        assert_eq!(sessions[0].total, 0);
+
+        // 2. Chat line containing "LOG FILE OPENING" does not close an active map visit.
+        let mut l = Log::default();
+        l.line("2026/12/25 10:00:00 ***** LOG FILE OPENING *****");
+        l.line(
+            "2026/12/25 10:01:00 1 a [INFO Client 1] Generating level 79 area \"MapA\" with seed 7",
+        );
+        l.line("2026/12/25 10:02:00 2 a [INFO Client 1] #Global: ***** LOG FILE OPENING *****");
+        l.line("2026/12/25 10:05:00 3 a [INFO Client 1] Generating level 65 area \"Hideout\" with seed 2");
+        let s = l.stats(0, seconds("2026/12/25 10:06:00").unwrap()).unwrap();
+        assert_eq!(s.runs.len(), 1);
+        assert_eq!(s.runs[0].time, 240);
+
+        // 3. Duplicate currency IDs in a single tab Shot are summed, not dropped.
+        let rates = Rates {
+            exalted_per_divine: 100.0,
+            divine: [("exalted".into(), 0.01)].into(),
+            ..Rates::default()
+        };
+        let a = Shot {
+            time: 0,
+            counts: vec![("exalted".into(), 5), ("exalted".into(), 2)],
+        };
+        let b = Shot {
+            time: 600,
+            counts: vec![("exalted".into(), 5), ("exalted".into(), 10)],
+        };
+        assert_eq!(Income::between(&a, &b, &rates).exalted, 8.0);
     }
 }

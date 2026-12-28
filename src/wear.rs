@@ -282,6 +282,9 @@ fn charm(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Advice {
     let on = worn.contains(&this);
     let mut a = Advice::about(CHARMS[0]);
     if wishes.is_empty() {
+        if on {
+            a.answer = Answer::On;
+        }
         return a;
     }
     let Some(s) = wishes.iter().find(|s| fits(s, this)) else {
@@ -372,9 +375,11 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
     for place in places(it) {
         let worn = w.worn.get(*place);
         let on = worn == Some(&this);
+        let mut matched_place = false;
         for s in g.slots.iter().filter(|s| about(s, place)) {
             let mut a = Advice::about(place);
             if let Some(u) = named(s, n) {
+                matched_place = true;
                 let hit = hit(s);
                 let again = worn.is_some_and(|x| x.unique == this.unique);
                 a.answer = match (on, hit) {
@@ -384,13 +389,22 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
                 };
                 a.worn = worn.map(|x| (x.title.clone(), 0));
                 a.unique = Some(u);
-                // Said only when no other place has anything to compare.
-                all.push((if hit { 150.0 } else { -100.0 }, a));
+                // Worn items always win; otherwise said only when no other
+                // place has anything to compare.
+                let rank = if on {
+                    200.0
+                } else if hit {
+                    150.0
+                } else {
+                    -100.0
+                };
+                all.push((rank, a));
                 continue;
             }
             if s.mods.is_empty() {
                 continue;
             }
+            matched_place = true;
             a.other_kind = kind(s).is_some_and(|k| it.category != Some(k));
             let lines = lines(s, it, n, db);
             a.have = pick(&lines, |l| l.part(&this) >= 0.5);
@@ -407,6 +421,8 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
                 Answer::On
             } else if a.other_kind {
                 Answer::No
+            } else if lines.is_empty() {
+                Answer::Silent
             } else if worn.is_some() {
                 let better = match a.base {
                     Some(Ordering::Less) => false,
@@ -423,9 +439,19 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
                 Answer::On => 200.0,
                 Answer::Wear => 100.0,
                 Answer::Maybe => 50.0,
-                _ => 0.0,
+                Answer::No => 0.0,
+                Answer::Silent => -50.0,
             };
             all.push((rank + score - old, a));
+        }
+        if on && !matched_place {
+            all.push((
+                200.0,
+                Advice {
+                    answer: Answer::On,
+                    ..Advice::about(place)
+                },
+            ));
         }
     }
     let best = all.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));

@@ -49,15 +49,30 @@ fn number(c: &[char], mut i: usize) -> Option<(f64, usize)> {
         i += 1;
     }
     let start = i;
+    let mut digits = 0usize;
+    let mut grouped = false;
     while let Some(&ch) = c.get(i) {
         if ch.is_ascii_digit() {
             s.push(ch);
+            digits += 1;
+        } else if ch == ','
+            && !s.contains('.')
+            && digits > 0
+            && (grouped && digits == 3 || (!grouped && digits <= 3 && c[start] != '0'))
+            && c.get(i + 1..i + 4)
+                .is_some_and(|g| g.iter().all(char::is_ascii_digit))
+            && !c.get(i + 4).is_some_and(char::is_ascii_digit)
+        {
+            // English thousands separator such as `1,250` or `1,250,000`.
+            grouped = true;
+            digits = 0;
         } else if (ch == '.' || ch == ',')
             && i > start
             && c.get(i + 1).is_some_and(char::is_ascii_digit)
             && !s.contains('.')
         {
             s.push('.');
+            digits = 0;
         } else {
             break;
         }
@@ -290,5 +305,11 @@ mod tests {
         assert_eq!(first_number("236 (augmented)"), Some(236.0));
         assert_eq!(first_number("+20% (augmented)"), Some(20.0));
         assert_eq!(first_number("1\u{a0}250/5000"), Some(1250.0));
+        assert_eq!(first_number("1,250/5,000"), Some(1250.0));
+        assert_eq!(first_number("1,250,000"), Some(1_250_000.0));
+        assert_eq!(first_number("1,250.5"), Some(1250.5));
+        // Russian decimal commas remain decimals.
+        assert_eq!(first_number("3,50"), Some(3.5));
+        assert_eq!(first_number("0,125"), Some(0.125));
     }
 }
