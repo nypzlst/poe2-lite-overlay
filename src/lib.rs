@@ -1,4 +1,5 @@
 pub mod app;
+pub mod clip;
 pub mod config;
 pub mod deals;
 pub mod guide;

@@ -18,11 +18,10 @@ use egui::{
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
@@ -44,7 +43,7 @@ use crate::config::{ALT, CTRL, Hotkey, SHIFT, Slot};
 use crate::guide::Folders;
 use crate::item;
 use crate::raster::{Canvas, Painter};
-use crate::{store, ui, update, vision};
+use crate::{clip, store, ui, update, vision};
 
 /// The game's window title is the same in every language.
 const GAME: &str = "Path of Exile 2";
@@ -63,8 +62,6 @@ const TIMER_DEALS: usize = 4;
 const TIMER_CHAT: usize = 5;
 const TIMER_NAP: usize = 6;
 const HOTKEY_ESC: i32 = 100;
-/// Clipboard text of an item never comes near this.
-const MAX_CLIP: usize = 64 * 1024;
 
 /// Side panels of the game are this wide relative to the window height.
 const SIDE: f32 = 0.617;
@@ -145,8 +142,8 @@ struct Host {
     started: Instant,
     visible: bool,
     hotkeys: bool,
-    /// Copy requested from the game; `true` = add the item to the stash.
-    copying: Option<bool>,
+    /// Copy requested from the game, along with what was in the clipboard before.
+    copying: Option<Copying>,
     /// Keys we still have to let go of.
     release: Vec<(VIRTUAL_KEY, bool)>,
     chat: Option<Chat>,
@@ -163,11 +160,17 @@ struct Host {
     restart: bool,
 }
 
+/// Copy requested from the game, along with what was in the clipboard before.
+struct Copying {
+    add: bool,
+    before: clip::Snapshot,
+}
+
 /// One line on its way to the chat, by one press of a button.
 struct Chat {
     line: String,
     /// What the player had in the clipboard.
-    before: Option<String>,
+    before: clip::Snapshot,
     step: u32,
     /// How long the game has not been in front.
     waited: u32,
@@ -579,9 +582,7 @@ impl Host {
             match vk {
                 0x43 => self.events.push(Event::Copy),
                 0x58 => self.events.push(Event::Cut),
-                0x56 => self
-                    .events
-                    .extend(clipboard_text(self.hwnd).map(Event::Paste)),
+                0x56 => self.events.extend(clip::text(self.hwnd).map(Event::Paste)),
                 _ => {}
             }
         }
@@ -791,7 +792,10 @@ impl Host {
             if self.copying.is_some() || GetForegroundWindow() != self.game || self.game.is_null() {
                 return;
             }
-            self.copying = Some(add);
+        }
+        let before = clip::Snapshot::capture(self.hwnd);
+        unsafe {
+            self.copying = Some(Copying { add, before });
             AddClipboardFormatListener(self.hwnd);
             SetTimer(self.hwnd, TIMER_COPY, 700, None);
         }
@@ -815,8 +819,8 @@ impl Host {
         if self.chat.is_some() || self.copying.is_some() || self.game_rect().is_none() {
             return;
         }
-        let before = clipboard_text(self.hwnd);
-        set_clipboard(self.hwnd, &line);
+        let before = clip::Snapshot::capture(self.hwnd);
+        clip::set_private_text(self.hwnd, &line);
         self.chat = Some(Chat {
             line,
             before,
@@ -842,7 +846,7 @@ impl Host {
             return;
         }
         // Whatever else is in the clipboard by now must not get into the chat.
-        let ours = c.step > 1 || clipboard_text(self.hwnd).as_deref() == Some(&*c.line);
+        let ours = c.step > 1 || clip::text(self.hwnd).as_deref() == Some(&*c.line);
         let mut keys = vec![];
         match c.step {
             // Ctrl goes up in any case, or the game believes it is held.
@@ -867,11 +871,8 @@ impl Host {
         // The game has taken the text by now.
         if c.step > 6 {
             unsafe { KillTimer(self.hwnd, TIMER_CHAT) };
-            let c = self.chat.take();
-            if let Some((before, line)) = c.and_then(|c| Some((c.before?, c.line)))
-                && clipboard_text(self.hwnd).as_deref() == Some(&*line)
-            {
-                set_clipboard(self.hwnd, &before);
+            if let Some(c) = self.chat.take() {
+                c.before.restore_if_text(self.hwnd, &c.line);
             }
         }
     }
@@ -885,10 +886,15 @@ impl Host {
     }
 
     fn copied(&mut self, after: &mut Vec<After>) {
-        let Some(add) = self.copying else { return };
+        let Some(copy) = self.copying.take() else {
+            return;
+        };
         self.stop_copying();
-        match clipboard_text(self.hwnd).filter(|t| item::looks_like_item(t)) {
-            Some(t) => self.app.item_text(&t, add),
+        match clip::take_item(self.hwnd, &copy.before, item::looks_like_item) {
+            Some(t) => {
+                clip::clean_history_async(t.clone());
+                self.app.item_text(&t, copy.add);
+            }
             None => {
                 self.app.check = None;
                 self.app.tab = Tab::Price;
@@ -1194,7 +1200,7 @@ impl Host {
         self.cursor = out.platform_output.cursor_icon;
         for c in out.platform_output.commands {
             if let egui::OutputCommand::CopyText(t) = c {
-                set_clipboard(self.hwnd, &t);
+                clip::set_text(self.hwnd, &t);
             }
         }
         let delay = out
@@ -1439,59 +1445,6 @@ fn grab(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
         GdiFlush();
     }
     s.pixels().to_vec()
-}
-
-fn open_clipboard(hwnd: HWND) -> bool {
-    // The game may still hold it for a moment after announcing the change.
-    (0..10).any(|_| {
-        let ok = unsafe { OpenClipboard(hwnd) } != 0;
-        if !ok {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        ok
-    })
-}
-
-const CF_UNICODETEXT: u32 = 13;
-
-fn clipboard_text(hwnd: HWND) -> Option<String> {
-    if !open_clipboard(hwnd) {
-        return None;
-    }
-    unsafe {
-        let mut text = None;
-        let h = GetClipboardData(CF_UNICODETEXT);
-        if !h.is_null() {
-            let p: *const u16 = GlobalLock(h).cast();
-            if !p.is_null() {
-                let max = (GlobalSize(h) / 2).min(MAX_CLIP);
-                let s = std::slice::from_raw_parts(p, max);
-                let end = s.iter().position(|c| *c == 0).unwrap_or(max);
-                text = Some(String::from_utf16_lossy(&s[..end]));
-                GlobalUnlock(h);
-            }
-        }
-        CloseClipboard();
-        text
-    }
-}
-
-fn set_clipboard(hwnd: HWND, text: &str) {
-    let data = wide(text);
-    if !open_clipboard(hwnd) {
-        return;
-    }
-    unsafe {
-        EmptyClipboard();
-        let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
-        let p: *mut u16 = GlobalLock(h).cast();
-        if !p.is_null() {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-            GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h);
-        }
-        CloseClipboard();
-    }
 }
 
 fn open(what: &str) {
