@@ -1301,6 +1301,17 @@ fn day_of(local_time: u64) -> String {
     }
 }
 
+fn day_readout(d: &crate::stash::Day) -> String {
+    let date = short_date(&d.date);
+    if d.divine >= 1.0 {
+        format!("{date}: {} бож. ({} возв.)", num(d.divine), num(d.exalted))
+    } else if d.divine > 0.0 {
+        format!("{date}: {} возв. ({} бож.)", num(d.exalted), num(d.divine))
+    } else {
+        format!("{date}: {} возв.", num(d.exalted))
+    }
+}
+
 fn sparkline(ui: &mut Ui, days: &[crate::stash::Day]) {
     if days.len() < 2 {
         return;
@@ -1325,12 +1336,29 @@ fn sparkline(ui: &mut Ui, days: &[crate::stash::Day]) {
     if let Some(p) = r.hover_pos() {
         let step = (rect.width() - 6.0) / (days.len() - 1) as f32;
         let i = (((p.x - rect.left() - 3.0) / step).round().max(0.0) as usize).min(days.len() - 1);
-        ui.painter().circle_filled(at(i), 4.0, TEXT);
-        r.on_hover_text(format!(
-            "{}: {} бож.",
-            short_date(&days[i].date),
-            num(days[i].divine)
+        let pt = at(i);
+        ui.painter()
+            .vline(pt.x, rect.y_range(), Stroke::new(1.0_f32, DIM));
+        ui.painter().circle_filled(pt, 5.0, GOLD);
+        ui.painter().circle_filled(pt, 3.0, TEXT);
+        let tip = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.id().with("spark_tip"),
         ));
+        let galley = tip.layout_no_wrap(day_readout(&days[i]), FontId::proportional(12.0), TEXT);
+        let pad = vec2(6.0, 3.0);
+        let size = galley.size() + pad * 2.0;
+        let x = (pt.x - size.x / 2.0).clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
+        let y = (rect.top() - size.y - 4.0).max(4.0);
+        let box_rect = egui::Rect::from_min_size(egui::pos2(x, y), size);
+        tip.rect(
+            box_rect,
+            CornerRadius::same(4),
+            Color32::from_rgb(24, 21, 18),
+            Stroke::new(1.0_f32, GOLD),
+            egui::StrokeKind::Outside,
+        );
+        tip.galley(box_rect.min + pad, galley, TEXT);
     }
 }
 
@@ -2834,5 +2862,21 @@ mod tests {
         assert_eq!(num(158_726.0), "158\u{a0}726");
         assert_eq!(num(-1234.0), "-1\u{a0}234");
         assert_eq!(num(0.0032), "0,0032");
+    }
+
+    #[test]
+    fn sparkline_day_readout_shows_both_currencies() {
+        let d = crate::stash::Day {
+            date: "2026-12-28".into(),
+            exalted: 2560.0,
+            divine: 6.87,
+        };
+        assert_eq!(day_readout(&d), "28.12: 6,87 бож. (2\u{a0}560 возв.)");
+        let small = crate::stash::Day {
+            date: "2026-12-26".into(),
+            exalted: 180.0,
+            divine: 0.51,
+        };
+        assert_eq!(day_readout(&small), "26.12: 180 возв. (0,51 бож.)");
     }
 }

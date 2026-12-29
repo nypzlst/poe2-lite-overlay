@@ -119,6 +119,8 @@ impl Label {
     }
 
     /// Letters against their background: how much every pixel stands out.
+    /// Uses absolute difference so both light text on dark tabs and black text
+    /// on white/light tabs produce the same silhouette.
     fn ink(&self) -> Vec<Vec<f32>> {
         let all: Vec<i32> = self.colors().into_iter().map(light).collect();
         if all.is_empty() {
@@ -129,7 +131,7 @@ impl Label {
                 let mut s = row.to_vec();
                 s.sort_unstable();
                 let back = s[s.len() / 2];
-                row.iter().map(|v| (v - back).max(0) as f32).collect()
+                row.iter().map(|v| (v - back).abs() as f32).collect()
             })
             .collect()
     }
@@ -195,33 +197,80 @@ fn lines(p: &Picture, k: f32) -> Vec<i32> {
     [LINE + FOLDER, LINE].into_iter().filter_map(near).collect()
 }
 
-/// The open tab is the one that is not darker than the line right above it.
+fn color_dist(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (i32::from(a[0]) - i32::from(b[0])).abs()
+        + (i32::from(a[1]) - i32::from(b[1])).abs()
+        + (i32::from(a[2]) - i32::from(b[2])).abs()
+}
+
+/// Median RGB colour of the horizontal separator line at `y`.
+fn line_rgb(p: &Picture, k: f32, y: i32) -> [u8; 3] {
+    let (mut rs, mut gs, mut bs) = (vec![], vec![], vec![]);
+    for x in (30..845).step_by(9) {
+        let [r, g, b] = p.at((x as f32 * k) as i32, y);
+        rs.push(r);
+        gs.push(g);
+        bs.push(b);
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let m = rs.len() / 2;
+    [rs[m], gs[m], bs[m]]
+}
+
+/// The open tab seamlessly joins the separator line in the exact same colour,
+/// whereas inactive tabs (even brighter white/light ones) either have a dark
+/// seam or a different colour.
 fn label(p: &Picture, k: f32, line: i32) -> Option<Label> {
     let at = |v: f32| (v * k).round() as i32;
-    let bright = line_strip(p, k, line).0;
+    let base = line_rgb(p, k, line);
+    let bright = light(base);
     if bright < 45 {
         return None;
     }
     let y = line - at(2.5).max(1);
-    let (mut best, mut start) = ((0, 0), None);
+    let limit = (bright + 40) / 4;
+    let range = at(30.0)..at(500.0);
+    // Pick the run whose colour right above `line` matches `base` most closely.
+    let mut best: Option<(i32, i32, i32)> = None; // (avg_dist, x0, x1)
+    let mut start: Option<(i32, i32)> = None; // (x0, dist_sum)
     for x in 0..=at(PANEL.0) {
-        let on = x < at(PANEL.0) && light(p.at(x, y)) * 10 >= bright * 7;
+        let dist = if x < at(PANEL.0) {
+            color_dist(p.at(x, y), base)
+        } else {
+            i32::MAX
+        };
+        let on = dist <= limit;
         match (on, start) {
-            (true, None) => start = Some(x),
-            (false, Some(s)) => {
-                if x - s > best.1 - best.0 {
-                    best = (s, x);
+            (true, None) => start = Some((x, dist)),
+            (true, Some((s, sum))) => start = Some((s, sum + dist)),
+            (false, Some((s, sum))) => {
+                let w = x - s;
+                if range.contains(&w) {
+                    let avg = sum / w;
+                    let better = match best {
+                        None => true,
+                        Some((ba, bx0, bx1)) => avg < ba || (avg == ba && w > bx1 - bx0),
+                    };
+                    if better {
+                        best = Some((avg, s, x));
+                    }
                 }
                 start = None;
             }
-            _ => {}
+            (false, None) => {}
         }
     }
-    let (x0, x1) = best;
-    (at(30.0)..at(500.0)).contains(&(x1 - x0)).then(|| {
-        let edge = at(5.0);
-        Label::cut(p, x0 + edge, x1 - edge, line - at(26.0), line - at(4.0))
-    })
+    let (_, x0, x1) = best?;
+    let edge = at(5.0);
+    Some(Label::cut(
+        p,
+        x0 + edge,
+        x1 - edge,
+        line - at(26.0),
+        line - at(4.0),
+    ))
 }
 
 /// Share of cell borders that can be seen where a grid moved up and left by
@@ -751,6 +800,37 @@ mod tests {
         covered.fill(350.0, LINE - 2.0, 120.0, 10.0, 0xff10_1010);
         let found = covered.look().unwrap();
         assert!(found.label.as_ref().is_some_and(|l| l.same(&name(1080, 7))));
+
+        // A wider, brighter inactive tab of another colour (e.g. white/grey) must
+        // not steal the label from a darker green active tab.
+        let mut coloured = Drawn::new(1080, false, 7);
+        coloured.lines(12, 0.0);
+        // Active tab (green) at x=100..220 + matching green separator line.
+        coloured.fill(20.0, LINE - 1.5, 846.0, 3.0, 0xff54_6e00);
+        coloured.fill(100.0, LINE - 30.0, 120.0, 30.0, 0xff4f_6800);
+        for i in 0..6 {
+            let x = 115.0 + 15.0 * i as f32;
+            let tall = 4.0 + (7 >> (2 * i) & 3) as f32 * 4.0;
+            coloured.fill(x, LINE - 22.0, 6.0, tall, 0xfff0_e8d8);
+        }
+        // Inactive white/light-grey tab (wider: x=260..420) with black text.
+        coloured.fill(260.0, LINE - 30.0, 160.0, 28.0, 0xffb0_b0b0);
+        coloured.fill(280.0, LINE - 20.0, 40.0, 10.0, 0xff10_1010);
+        let got = coloured.look().and_then(|f| f.label).unwrap();
+        assert!(got.same(&name(1080, 7)));
+
+        // Recolouring a tab from dark (white text) to light (black text) keeps matching.
+        let mut light_tab = Drawn::new(1080, false, 7);
+        light_tab.lines(12, 0.0);
+        light_tab.fill(20.0, LINE - 1.5, 846.0, 3.0, 0xffc0_c0c0);
+        light_tab.fill(100.0, LINE - 30.0, 120.0, 30.0, 0xffc0_c0c0);
+        for i in 0..6 {
+            let x = 115.0 + 15.0 * i as f32;
+            let tall = 4.0 + (7 >> (2 * i) & 3) as f32 * 4.0;
+            light_tab.fill(x, LINE - 22.0, 6.0, tall, 0xff10_1010);
+        }
+        let light_lbl = light_tab.look().and_then(|f| f.label).unwrap();
+        assert!(light_lbl.same(&name(1080, 7)));
     }
 
     #[test]
