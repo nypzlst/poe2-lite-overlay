@@ -94,23 +94,42 @@ impl Counted {
         }
     }
 
-    /// The same tab counted again?
-    fn is(&self, kind: Kind, label: Option<&Label>, piles: &[Pile]) -> bool {
-        if self.kind != kind {
+    /// Same tab recognized by its drawn name, even if a tooltip caused its
+    /// grid detection to fall back to `Kind::Special`.
+    fn same_label(&self, label: Option<&Label>) -> bool {
+        matches!((&self.label, label), (Some(a), Some(b)) if a.same(b))
+    }
+
+    /// Fallback match when at least one of the two counts has no readable name.
+    fn same_without_label(&self, kind: Kind, label: Option<&Label>, piles: &[Pile]) -> bool {
+        if matches!((&self.label, label), (Some(_), Some(_))) {
             return false;
         }
+        if self.kind == Kind::Currency && kind == Kind::Currency {
+            return true;
+        }
+        let compatible = self.kind == kind || self.kind == Kind::Special || kind == Kind::Special;
+        if !compatible {
+            return false;
+        }
+        let same = piles
+            .iter()
+            .filter(|p| self.piles.iter().any(|o| o.ids == p.ids))
+            .count();
+        let (min_len, max_len) = (
+            self.piles.len().min(piles.len()),
+            self.piles.len().max(piles.len()),
+        );
         match (&self.label, label) {
-            (Some(a), Some(b)) => a.same(b),
-            // Without a name: there is hardly ever a second currency tab, and
-            // elsewhere most of the things still lie there.
-            _ if kind == Kind::Currency => true,
-            (None, Some(_)) | (Some(_), None) => false,
-            (None, None) => {
-                let same = piles
-                    .iter()
-                    .filter(|p| self.piles.iter().any(|o| o.ids == p.ids));
-                same.count() * 10 >= self.piles.len().max(piles.len()) * 7
+            // Both nameless: keep the original 70% overlap rule (handles 1-pile and empty tabs).
+            (None, None) => self.kind == kind && same * 10 >= max_len * 7,
+            // One scan missed the tab name (e.g. tooltip covered the header): merge when
+            // multiple stacks clearly identify the same tab.
+            (None, Some(_)) | (Some(_), None) => {
+                same >= 2
+                    && (same * 10 >= max_len * 6 || (min_len >= 3 && same * 10 >= min_len * 7))
             }
+            (Some(_), Some(_)) => false,
         }
     }
 }
@@ -163,10 +182,16 @@ impl Stash {
     /// Stores a fresh count over the last one of the same tab. Returns its
     /// place in the list.
     pub fn put(&mut self, mut new: Counted) -> usize {
+        // Exact tab-name matches always win over nameless/content heuristics.
         let old = self
             .tabs
             .iter()
-            .position(|t| t.is(new.kind, new.label.as_ref(), &new.piles));
+            .position(|t| t.same_label(new.label.as_ref()))
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|t| t.same_without_label(new.kind, new.label.as_ref(), &new.piles))
+            });
         let Some(i) = old else {
             new.id = self.tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
             self.tabs.push(new);
@@ -174,6 +199,11 @@ impl Stash {
         };
         let old = &mut self.tabs[i];
         new.id = old.id;
+        // Do not downgrade a known Currency/Grid tab to Special when a tooltip
+        // hid part of its frame.
+        if new.kind == Kind::Special && old.kind != Kind::Special {
+            new.kind = old.kind;
+        }
         // Lookalikes the player has already told apart stay that way.
         for p in new.piles.iter_mut().filter(|p| p.ids.len() > 1) {
             let twin = old
@@ -359,5 +389,34 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         let back: Stash = serde_json::from_str(&text).unwrap();
         assert_eq!(back.upgraded().tabs.len(), 4);
+    }
+
+    #[test]
+    fn tooltip_kind_fallback_or_missing_label_does_not_duplicate_tab() {
+        let mut s = Stash::default();
+        let essences = &[
+            ("essence-a", 4),
+            ("essence-b", 2),
+            ("essence-c", 5),
+            ("essence-d", 1),
+        ];
+        // Initial clean count of a Grid tab.
+        assert_eq!(s.put(tab(Kind::Grid, label(2), essences)), 0);
+        // Same label detected as Special (e.g. tooltip hid grid borders) updates in place.
+        assert_eq!(s.put(tab(Kind::Special, label(2), &essences[..2])), 0);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].kind, Kind::Grid);
+
+        // Tooltip covered the tab header (label = None), but the visible stacks match.
+        assert_eq!(s.put(tab(Kind::Grid, None, &essences[..3])), 0);
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.tabs[0].label.is_some());
+
+        // Reverse order: nameless count first, then clean labeled count upgrades it.
+        let mut s2 = Stash::default();
+        assert_eq!(s2.put(tab(Kind::Grid, None, &essences[..3])), 0);
+        assert_eq!(s2.put(tab(Kind::Grid, label(5), essences)), 0);
+        assert_eq!(s2.tabs.len(), 1);
+        assert!(s2.tabs[0].label.is_some());
     }
 }

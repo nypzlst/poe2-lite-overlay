@@ -134,10 +134,12 @@ impl Label {
             .collect()
     }
 
-    /// The same name, give or take a pixel.
+    /// The same name, give or take a few pixels of border or height jitter.
     pub fn same(&self, o: &Self) -> bool {
         let (a, b) = (self.ink(), o.ink());
-        if a.is_empty() || a.len() != b.len() || self.w.abs_diff(o.w) > 3 {
+        let dw = self.w.abs_diff(o.w);
+        let dh = a.len().abs_diff(b.len());
+        if a.is_empty() || b.is_empty() || dh > 2 || dw > 6 {
             return false;
         }
         let at = |v: &[Vec<f32>], x: i32, y: i32| {
@@ -146,7 +148,7 @@ impl Label {
                 .copied()
                 .unwrap_or(0.0)
         };
-        let (w, h) = (self.w.max(o.w) as i32, a.len() as i32);
+        let (w, h) = (self.w.max(o.w) as i32, a.len().max(b.len()) as i32);
         let near = |dx: i32, dy: i32| {
             let (mut ab, mut aa, mut bb) = (0.0, 1.0, 1.0);
             for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
@@ -157,27 +159,37 @@ impl Label {
             }
             ab / (aa * bb).sqrt()
         };
-        (-3..=3).any(|dx| (-1..=1).any(|dy| near(dx, dy) > 0.9))
+        let rx = (dw as i32).max(3);
+        let ry = (dh as i32).max(1);
+        (-rx..=rx).any(|dx| (-ry..=ry).any(|dy| near(dx, dy) > 0.9))
     }
 }
 
 /// Tabs inside an open folder hang lower, under a second row of names.
 const FOLDER: f32 = 47.0;
 
+/// Median brightness of a horizontal strip across the stash panel, and how
+/// many sampled points deviate strongly from it.
+fn line_strip(p: &Picture, k: f32, y: i32) -> (i32, usize, usize) {
+    let mut v: Vec<i32> = (30..845)
+        .step_by(9)
+        .map(|x| light(p.at((x as f32 * k) as i32, y)))
+        .collect();
+    v.sort_unstable();
+    let mid = v[v.len() / 2];
+    let off = v.iter().filter(|c| (**c - mid).abs() > mid / 5).count();
+    (mid, off, v.len())
+}
+
 /// Where the line under the tab names is, the lower row of names first.
 fn lines(p: &Picture, k: f32) -> Vec<i32> {
-    let row = |y: i32| {
-        let xs = (30..845).step_by(9).map(|x| (x as f32 * k) as i32);
-        let v: Vec<i32> = xs.map(|x| light(p.at(x, y))).collect();
-        let mean = v.iter().sum::<i32>() / v.len() as i32;
-        let off = v.iter().filter(|c| (**c - mean).abs() > mean / 5).count();
-        (mean, off * 12 < v.len())
-    };
     let near = |at: f32| {
         let y = (at * k) as i32;
         (y - 3..=y + 3).find(|&y| {
-            let (mean, even) = row(y);
-            even && mean >= 45 && row(y + (4.0 * k).round() as i32).0 * 2 < mean
+            let (mid, off, len) = line_strip(p, k, y);
+            let below = line_strip(p, k, y + (4.0 * k).round() as i32).0;
+            // Allow up to a quarter of the line to be covered by a tooltip or cursor.
+            off * 4 < len && mid >= 45 && below * 2 < mid
         })
     };
     [LINE + FOLDER, LINE].into_iter().filter_map(near).collect()
@@ -186,7 +198,10 @@ fn lines(p: &Picture, k: f32) -> Vec<i32> {
 /// The open tab is the one that is not darker than the line right above it.
 fn label(p: &Picture, k: f32, line: i32) -> Option<Label> {
     let at = |v: f32| (v * k).round() as i32;
-    let bright = light(p.at(at(400.0), line));
+    let bright = line_strip(p, k, line).0;
+    if bright < 45 {
+        return None;
+    }
     let y = line - at(2.5).max(1);
     let (mut best, mut start) = ((0, 0), None);
     for x in 0..=at(PANEL.0) {
@@ -539,7 +554,7 @@ pub fn look(p: &Picture, reader: &Reader, book: Option<&Book>) -> Option<Found> 
     }
     Some(Found {
         kind,
-        label: framed.then(|| label(p, k, line)).flatten(),
+        label: label(p, k, line),
         stacks,
         strangers,
     })
@@ -729,6 +744,13 @@ mod tests {
             .colors()
             .is_empty()
         );
+        // A tooltip covering part of the separator line (including x = 400) must
+        // not hide the active tab's label.
+        let mut covered = Drawn::new(1080, false, 7);
+        covered.lines(12, 0.0);
+        covered.fill(350.0, LINE - 2.0, 120.0, 10.0, 0xff10_1010);
+        let found = covered.look().unwrap();
+        assert!(found.label.as_ref().is_some_and(|l| l.same(&name(1080, 7))));
     }
 
     #[test]
