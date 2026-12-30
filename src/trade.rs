@@ -286,7 +286,10 @@ impl Trade {
         for (age, words) in FRESH {
             let r = match self.search(http, league, &lately(body, age)) {
                 Ok(r) => r,
-                Err(_) if best.is_some() => break,
+                // Adding `indexed` adds a `trade_filters` group and may exceed
+                // the unauthenticated complexity cap; keep the already-fetched
+                // result instead of failing the search.
+                Err(_) if best.is_some() || all.is_some() => break,
                 Err(e) => return Err(e),
             };
             // Too few to tell a price: better the lots of a longer time.

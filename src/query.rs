@@ -48,6 +48,8 @@ pub struct Search {
     pub filters: Vec<Filter>,
 }
 
+/// Maximum query complexity accepted by pathofexile.com without logging in.
+pub const BUDGET: usize = 4;
 const MAX_DEFAULT: usize = 5;
 /// Scores from here on are only used when nothing better is left.
 const WEAK: u32 = 20;
@@ -74,7 +76,9 @@ impl Search {
             category: it.category,
             rarity: None,
             same_base: true,
-            hide_corrupted: !it.corrupted && it.ilvl.is_some(),
+            // `misc_filters.corrupted` alone uses 2 of the 4 unauthenticated
+            // filter slots on pathofexile.com, so leave it opt-in.
+            hide_corrupted: false,
             waystone_tier: it.waystone_tier,
             filters: vec![],
         };
@@ -84,11 +88,13 @@ impl Search {
                 s.name.clone_from(&it.name);
             }
         } else if it.ilvl.is_some() {
-            // A plain tablet costs several times less than a rare one.
+            // A plain tablet costs several times less than a rare one. For rare
+            // gear, omitting `rarity: rare` leaves room for an extra stat within
+            // the site's unauthenticated complexity cap.
             s.rarity = match it.rarity {
                 Rarity::Normal => Some("normal"),
                 Rarity::Magic => Some("magic"),
-                Rarity::Rare => Some("rare"),
+                Rarity::Rare if it.is_tablet() => Some("rare"),
                 _ => None,
             };
         }
@@ -249,20 +255,67 @@ impl Search {
         }
     }
 
-    /// Ticks what usually makes the price; the rest stays one click away.
+    /// Approximate filter complexity under pathofexile.com's unauthenticated
+    /// limit (`BUDGET`). Non-`type_filters` groups cost 1 for the group plus 1
+    /// per filter inside it.
+    pub fn complexity(&self) -> usize {
+        let mut cost = 0usize;
+        let by_base = self.base.is_some() && (self.same_base || self.category.is_none());
+        if self.name.is_some() {
+            cost += 1;
+        }
+        if by_base || self.category.is_some() {
+            cost += 1;
+        }
+        if self.rarity.is_some() {
+            cost += 1;
+        }
+        let mut extra_groups: Vec<&str> = vec![];
+        let mut prop_cost = |group: &'static str| -> usize {
+            if group != "type_filters" && !extra_groups.contains(&group) {
+                extra_groups.push(group);
+                2
+            } else {
+                1
+            }
+        };
+        if self.waystone_tier.is_some() {
+            cost += prop_cost("map_filters");
+        }
+        if self.hide_corrupted {
+            cost += prop_cost("misc_filters");
+        }
+        for f in self.filters.iter().filter(|f| f.on) {
+            match &f.target {
+                Target::Property(group, _) => cost += prop_cost(group),
+                Target::Stat(ids) => cost += ids.len().max(1),
+            }
+        }
+        cost
+    }
+
+    /// Ticks what usually makes the price while staying within `BUDGET`.
     fn choose_defaults(&mut self, it: &Item) {
         // Charges left: a used tablet is worth less than a new one.
-        if it.category == Some("map.tablet") {
-            self.filters
-                .iter_mut()
-                .filter(|f| f.tag == Tag::Mod(Kind::Implicit))
-                .for_each(|f| f.on = true);
+        if it.is_tablet() {
+            for i in 0..self.filters.len() {
+                if self.filters[i].tag == Tag::Mod(Kind::Implicit) {
+                    self.filters[i].on = true;
+                    if self.complexity() > BUDGET {
+                        self.filters[i].on = false;
+                    }
+                }
+            }
         }
         if it.rarity == Rarity::Gem {
-            self.filters
-                .iter_mut()
-                .filter(|f| f.label == "Уровень камня")
-                .for_each(|f| f.on = true);
+            for i in 0..self.filters.len() {
+                if self.filters[i].label == "Уровень камня" {
+                    self.filters[i].on = true;
+                    if self.complexity() > BUDGET {
+                        self.filters[i].on = false;
+                    }
+                }
+            }
             return;
         }
         if it.rarity != Rarity::Rare || it.unidentified || it.waystone_tier.is_some() {
@@ -281,8 +334,18 @@ impl Search {
         ranked.sort_unstable();
         // Weak mods only help to fill up a search that would be too broad.
         let strong = ranked.iter().filter(|(s, _)| *s < WEAK).count();
-        for &(_, i) in ranked.iter().take(strong.clamp(3, MAX_DEFAULT)) {
+        let mut ticked = 0usize;
+        let cap = strong.clamp(3, MAX_DEFAULT);
+        for &(_, i) in &ranked {
+            if ticked >= cap {
+                break;
+            }
             self.filters[i].on = true;
+            if self.complexity() <= BUDGET {
+                ticked += 1;
+            } else {
+                self.filters[i].on = false;
+            }
         }
     }
 
@@ -342,10 +405,10 @@ fn score(f: &Filter, armour: bool, martial: bool, has_total: bool) -> Option<u32
         (Target::Property(_, id), _) => match *id {
             "dps" if martial => Some(0),
             "pdps" | "edps" if martial && f.value >= Some(100.0) => Some(1),
-            "ar" | "ev" | "es" | "ward" if armour && f.value >= Some(60.0) => Some(2),
+            "ar" | "ev" | "es" | "ward" if armour && f.value >= Some(60.0) => Some(5),
             _ => None,
         },
-        (_, Tag::Total) => Some(3),
+        (_, Tag::Total) => Some(2),
         (_, Tag::Mod(Kind::Explicit | Kind::Fractured | Kind::Desecrated | Kind::Crafted)) => {
             let l = f.label.to_lowercase();
             let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
@@ -479,5 +542,75 @@ mod tests {
             !s.filters.iter().any(|f| f.tag == Tag::Total),
             "only one player resistance line should not create a total filter"
         );
+    }
+
+    #[test]
+    fn default_searches_stay_within_unauthenticated_budget() {
+        // Normal tablet with implicit charges remaining.
+        let tablet = Item {
+            category: Some("map.tablet"),
+            rarity: Rarity::Normal,
+            base: "Заражённая плитка".into(),
+            base_known: true,
+            ilvl: Some(80),
+            mods: vec![Mod {
+                kind: Kind::Implicit,
+                affix: None,
+                tier: None,
+                text: "Добавляет Заражение на карту\nОсталось зарядов - 10".into(),
+                stat: Some(StatMatch {
+                    ids: vec!["implicit.stat_4041853756".into()],
+                    value: Some(10.0),
+                    range: None,
+                }),
+            }],
+            ..Item::default()
+        };
+        let s = Search::new(&tablet, 90);
+        assert!(!s.hide_corrupted);
+        assert!(s.complexity() <= BUDGET, "tablet cost={}", s.complexity());
+
+        // Unique amulet.
+        let unique = Item {
+            category: Some("accessory.amulet"),
+            rarity: Rarity::Unique,
+            name: Some("Медальон твёрдого шага".into()),
+            base: "Амулет с нефритом".into(),
+            base_known: true,
+            ilvl: Some(81),
+            ..Item::default()
+        };
+        let s = Search::new(&unique, 90);
+        assert!(s.complexity() <= BUDGET, "unique cost={}", s.complexity());
+
+        // Rare ring with 5 strong explicit mods must still stay <= BUDGET.
+        let mk = |id: &str, text: &str, value: f64| Mod {
+            kind: Kind::Explicit,
+            affix: None,
+            tier: Some(1),
+            text: text.into(),
+            stat: Some(StatMatch {
+                ids: vec![id.into()],
+                value: Some(value),
+                range: None,
+            }),
+        };
+        let ring = Item {
+            category: Some("accessory.ring"),
+            rarity: Rarity::Rare,
+            base: "Iron Ring".into(),
+            base_known: true,
+            ilvl: Some(80),
+            mods: vec![
+                mk("explicit.a", "+90 to maximum Life", 90.0),
+                mk("explicit.b", "+35% to Chaos Resistance", 35.0),
+                mk("explicit.c", "+40% to Fire Resistance", 40.0),
+                mk("explicit.d", "+40% to Cold Resistance", 40.0),
+                mk("explicit.e", "+20% increased Cast Speed", 20.0),
+            ],
+            ..Item::default()
+        };
+        let s = Search::new(&ring, 90);
+        assert!(s.complexity() <= BUDGET, "rare cost={}", s.complexity());
     }
 }

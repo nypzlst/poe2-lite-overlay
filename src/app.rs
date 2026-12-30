@@ -44,6 +44,16 @@ pub enum Tab {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyMode {
+    /// Normal price check (`Slot::Price`).
+    Price,
+    /// Add item to stash (`Slot::Add`).
+    Add,
+    /// Offline waystone / tablet check (`Slot::Inspect`), never auto-searches.
+    Inspect,
+}
+
 #[derive(Debug)]
 pub enum Action {
     Close,
@@ -128,6 +138,8 @@ pub struct Check {
     pub advice: Option<Advice>,
     /// Goes to the stash as soon as its price is known.
     add: bool,
+    /// Opened via the quick map/tablet check hotkey: keep price search collapsed.
+    pub inspect_only: bool,
 }
 
 pub struct App {
@@ -179,7 +191,7 @@ pub struct App {
     pub book_busy: Option<(usize, usize)>,
     /// A screenshot that waits for the pictures, and its time.
     waiting_shot: Option<(Picture, u64)>,
-    waiting_text: Option<(String, bool)>,
+    waiting_text: Option<(String, CopyMode)>,
     next_id: u64,
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
@@ -270,8 +282,8 @@ impl App {
                 Reply::Db(Ok(db)) => {
                     self.db = Some(db);
                     self.db_error = None;
-                    if let Some((text, add)) = self.waiting_text.take() {
-                        self.item_text(&text, add);
+                    if let Some((text, mode)) = self.waiting_text.take() {
+                        self.item_text(&text, mode);
                     }
                     self.count_waiting();
                 }
@@ -338,8 +350,8 @@ impl App {
                             self.rates_error = None;
                             let _ = store::save_cached("rates.json", &self.rates);
                             self.stash_changed();
-                            if let Some((text, add)) = self.waiting_text.take() {
-                                self.item_text(&text, add);
+                            if let Some((text, mode)) = self.waiting_text.take() {
+                                self.item_text(&text, mode);
                             }
                         }
                         Ok(_) => self.want_rates(),
@@ -438,14 +450,16 @@ impl App {
     }
 
     /// Item text arrived from the clipboard.
-    pub fn item_text(&mut self, text: &str, add: bool) {
+    pub fn item_text(&mut self, text: &str, mode: CopyMode) {
+        let add = mode == CopyMode::Add;
+        let inspect = mode == CopyMode::Inspect;
         self.note = None;
         self.tab = Tab::Price;
         if let Some(l) = Lang::of(text) {
             self.set_language(l);
         }
         let Some(db) = self.db.clone() else {
-            self.waiting_text = Some((text.to_owned(), add));
+            self.waiting_text = Some((text.to_owned(), mode));
             self.note = Some("Загружаю базу свойств…".into());
             return;
         };
@@ -455,9 +469,14 @@ impl App {
             self.note = Some("Не получилось разобрать предмет".into());
             return;
         };
+        if inspect && !item.is_waystone() && !item.is_tablet() {
+            self.check = None;
+            self.note = Some("Наведи курсор на путевой камень или плитку".into());
+            return;
+        }
         if item.currency_id.is_some() && self.rates_busy && self.rates.divine.is_empty() {
             self.check = None;
-            self.waiting_text = Some((text.to_owned(), add));
+            self.waiting_text = Some((text.to_owned(), mode));
             self.note = Some("Загружаю курсы…".into());
             return;
         }
@@ -466,8 +485,8 @@ impl App {
             let _ = store::save("config.json", &self.cfg);
         }
         self.next_id += 1;
-        // Waystones are looked through by the dozen, mostly for their
-        // modifiers: that must not eat up the site's limit of searches.
+        // Waystones (and quick map/tablet checks) are looked through by the
+        // dozen: that must not eat up the site's limit of searches.
         let is_waystone = item.is_waystone();
         if is_waystone {
             self.remember_waystone(&item);
@@ -482,6 +501,7 @@ impl App {
             added: false,
             advice: None,
             add,
+            inspect_only: inspect,
         });
         self.advise();
         self.match_rate();
@@ -491,7 +511,7 @@ impl App {
                 self.keep_checked();
                 self.tab = Tab::Stash;
             }
-        } else if add || (self.cfg.auto_search && !is_waystone) {
+        } else if add || (self.cfg.auto_search && !is_waystone && !inspect) {
             self.run_search();
         }
     }

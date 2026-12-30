@@ -56,17 +56,25 @@ impl Hotkey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Price,
+    Inspect,
     Snapshot,
     Add,
     Panel,
 }
 
 impl Slot {
-    pub const ALL: [Self; 4] = [Self::Price, Self::Snapshot, Self::Add, Self::Panel];
+    pub const ALL: [Self; 5] = [
+        Self::Price,
+        Self::Inspect,
+        Self::Snapshot,
+        Self::Add,
+        Self::Panel,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Price => "Узнать цену предмета",
+            Self::Inspect => "Проверить карту / плитку",
             Self::Snapshot => "Посчитать вкладку тайника",
             Self::Add => "Добавить предмет к стешу",
             Self::Panel => "Открыть или закрыть окно",
@@ -111,6 +119,7 @@ pub struct Config {
     /// Player marks on Precursor Tablets (by kind and by modifier).
     pub tablets: tablets::Rules,
     pub price: Hotkey,
+    pub inspect: Hotkey,
     pub snapshot: Hotkey,
     pub add: Hotkey,
     pub panel: Hotkey,
@@ -140,6 +149,7 @@ impl Default for Config {
             dangers: vec![],
             tablets: tablets::Rules::default(),
             price: Hotkey::new(CTRL, b'D'),
+            inspect: Hotkey::new(CTRL | ALT, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),
             add: Hotkey::new(CTRL | ALT, b'A'),
             panel: Hotkey::new(CTRL | ALT, b'O'),
@@ -151,6 +161,7 @@ impl Config {
     pub fn key(&self, s: Slot) -> Hotkey {
         match s {
             Slot::Price => self.price,
+            Slot::Inspect => self.inspect,
             Slot::Snapshot => self.snapshot,
             Slot::Add => self.add,
             Slot::Panel => self.panel,
@@ -160,6 +171,7 @@ impl Config {
     pub fn set_key(&mut self, s: Slot, k: Hotkey) {
         match s {
             Slot::Price => self.price = k,
+            Slot::Inspect => self.inspect = k,
             Slot::Snapshot => self.snapshot = k,
             Slot::Add => self.add = k,
             Slot::Panel => self.panel = k,

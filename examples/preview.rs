@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId, pos2, vec2};
-use poe2_lite_overlay::app::{Action, App, Look, Tab, Update};
+use poe2_lite_overlay::app::{Action, App, CopyMode, Look, Tab, Update};
 use poe2_lite_overlay::guide::{Folders, Shelf};
 use poe2_lite_overlay::history::{Earned, Past};
 use poe2_lite_overlay::item;
@@ -142,14 +142,17 @@ fn main() {
         .map(|t| format!("Класс предмета:{t}"))
         .collect();
     for (n, i) in [("1-staff", 0), ("2-belt", 3), ("3-unique", 5)] {
-        app.item_text(&items[i], false);
+        app.item_text(&items[i], CopyMode::Price);
         wait(&mut app, n, |a| {
             !matches!(a.check.as_ref().unwrap().look, Look::Busy)
         });
         s.save(&mut app, n);
     }
     app.keep_checked();
-    app.item_text("Класс предмета: Валюта для размещения\nРедкость: Валюта\nСфера хаоса\n--------\nРазмер стопки: 15/20", false);
+    app.item_text(
+        "Класс предмета: Валюта для размещения\nРедкость: Валюта\nСфера хаоса\n--------\nРазмер стопки: 15/20",
+        CopyMode::Price,
+    );
     s.save(&mut app, "4-currency");
     dragging(&mut s, &mut app);
     trades(&mut s, &mut app);
@@ -520,7 +523,7 @@ fn verdicts(s: &mut Shot, app: &mut App, items: &[String]) {
         })
     };
     let show = |s: &mut Shot, app: &mut App, i: usize, look: Look, name: &str| {
-        app.item_text(&items[i], false);
+        app.item_text(&items[i], CopyMode::Price);
         wait(app, "названия", |a| {
             a.guide.mine.is_none() || a.names_ready()
         });
@@ -640,7 +643,7 @@ fn waystones(s: &mut Shot, app: &mut App) {
     let text = std::fs::read_to_string("tests/fixtures/waystones_ru.txt").unwrap();
     let stones: Vec<&str> = text.split("\n\n").collect();
     app.cfg.dangers.clear();
-    app.item_text(stones[0], false);
+    app.item_text(stones[0], CopyMode::Price);
     s.save(app, "5e-stone-first");
     let hard = [
         "молнии",
@@ -652,10 +655,10 @@ fn waystones(s: &mut Shot, app: &mut App) {
     for d in maps::known(Lang::Ru).filter(|d| hard.iter().any(|h| d.text.contains(h))) {
         maps::toggle(&mut app.cfg.dangers, d);
     }
-    app.item_text(stones[0], false);
+    app.item_text(stones[0], CopyMode::Price);
     s.save(app, "5f-stone-bad");
     let closed = stones.iter().find(|t| t.contains("Неопознано")).unwrap();
-    app.item_text(closed, false);
+    app.item_text(closed, CopyMode::Price);
     s.save(app, "5g-stone-closed");
     app.tab = Tab::Maps;
     app.note = None;
@@ -733,6 +736,6 @@ fn killers(s: &mut Shot, app: &mut App, stones: &[&str]) {
         s.save(app, name);
     }
     let cursed = stones.iter().find(|t| t.contains("подожженной")).unwrap();
-    app.item_text(cursed, false);
+    app.item_text(cursed, CopyMode::Price);
     s.save(app, "5n-stone-suspect");
 }

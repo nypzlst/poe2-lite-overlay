@@ -586,6 +586,7 @@ fn price(ui: &mut Ui, app: &mut App) {
     };
     item_card(ui, app, &c.item);
     let stone = c.item.is_waystone();
+    let compact = stone || c.inspect_only;
     if stone {
         waystone(ui, app, &c.item);
     } else if c.item.is_tablet() {
@@ -601,7 +602,7 @@ fn price(ui: &mut Ui, app: &mut App) {
         ui.add_space(2.0);
         let half = (ui.available_height() * 0.5).max(150.0);
         scroll().id_salt("filters").max_height(half).show(ui, |ui| {
-            if stone {
+            if compact {
                 ui.collapsing(
                     small("Искать цену по свойствам"),
                     |ui| {
@@ -612,11 +613,21 @@ fn price(ui: &mut Ui, app: &mut App) {
                 filters(ui, &mut c.search);
             }
         });
+        if c.search.complexity() > crate::query::BUDGET {
+            ui.label(
+                RichText::new(format!(
+                    "Выбрано слишком много фильтров (лимит сайта без входа — {})",
+                    crate::query::BUDGET
+                ))
+                .size(12.0)
+                .color(GOLD),
+            );
+        }
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let busy = matches!(c.look, Look::Busy) || waiting(&c.look).is_some();
             let b = egui::Button::new(strong(
-                if stone {
+                if compact {
                     "Узнать цену"
                 } else {
                     "Искать"
@@ -2003,10 +2014,10 @@ fn maps_tab(ui: &mut Ui, app: &mut App) {
 }
 
 fn tablets_tab(ui: &mut Ui, app: &mut App) {
-    let key = app.cfg.price.label();
+    let key = app.cfg.inspect.label();
     ui.label("Отметь, какие плитки оставлять себе, какие сливать на продажу, а какие не нужны.");
     ui.label(small(format!(
-        "{key} на плитке сразу покажет метку. Ставить и менять метки можно и там."
+        "{key} на плитке покажет метку без запроса на сайт. Ставить и менять метки можно и там."
     )));
     ui.add_space(6.0);
     scroll()

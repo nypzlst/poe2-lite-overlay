@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::GUID;
 
-use crate::app::{Action, App, Tab};
+use crate::app::{Action, App, CopyMode, Tab};
 use crate::config::{ALT, CTRL, Hotkey, SHIFT, Slot};
 use crate::guide::Folders;
 use crate::item;
@@ -162,7 +162,7 @@ struct Host {
 
 /// Copy requested from the game, along with what was in the clipboard before.
 struct Copying {
-    add: bool,
+    mode: CopyMode,
     before: clip::Snapshot,
 }
 
@@ -673,13 +673,14 @@ impl Host {
             return self.hide(after);
         }
         match Slot::ALL.get(id as usize) {
-            Some(Slot::Price)
+            Some(Slot::Price | Slot::Inspect)
                 if self.panel() && self.app.tab == Tab::Price && !self.over_item() =>
             {
                 self.hide(after);
             }
-            Some(Slot::Price) => self.copy_item(false),
-            Some(Slot::Add) => self.copy_item(true),
+            Some(Slot::Price) => self.copy_item(CopyMode::Price),
+            Some(Slot::Inspect) => self.copy_item(CopyMode::Inspect),
+            Some(Slot::Add) => self.copy_item(CopyMode::Add),
             Some(Slot::Panel) => self.toggle(false, after),
             Some(Slot::Snapshot) => self.snapshot(after),
             None => {}
@@ -786,7 +787,7 @@ impl Host {
     ///
     /// Alt must stay out of it: the game pins the item description for as long
     /// as it believes Alt is held. Since 1.0 the text is detailed without it.
-    fn copy_item(&mut self, add: bool) {
+    fn copy_item(&mut self, mode: CopyMode) {
         let held = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
         unsafe {
             if self.copying.is_some() || GetForegroundWindow() != self.game || self.game.is_null() {
@@ -795,7 +796,7 @@ impl Host {
         }
         let before = clip::Snapshot::capture(self.hwnd);
         unsafe {
-            self.copying = Some(Copying { add, before });
+            self.copying = Some(Copying { mode, before });
             AddClipboardFormatListener(self.hwnd);
             SetTimer(self.hwnd, TIMER_COPY, 700, None);
         }
@@ -893,7 +894,7 @@ impl Host {
         match clip::take_item(self.hwnd, &copy.before, item::looks_like_item) {
             Some(t) => {
                 clip::clean_history_async(t.clone());
-                self.app.item_text(&t, copy.add);
+                self.app.item_text(&t, copy.mode);
             }
             None => {
                 self.app.check = None;
