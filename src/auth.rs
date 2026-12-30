@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, c_void};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::mem::{transmute, zeroed};
@@ -39,15 +40,17 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, REG_SZ, RegCloseKey,
     RegOpenKeyExW, RegQueryValueExW,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, IMAGE_ICON, KillTimer,
     LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+use crate::http::Client;
 use crate::lang::Lang;
 use crate::store;
 
@@ -58,11 +61,43 @@ const FILE: &str = "trade-auth.bin";
 const ENTROPY: &[u8] = b"poe2-lite-overlay-trade-auth-v1";
 const PROFILE_PREFIX: &str = "webview2-login-";
 const CLASS_NAME: &str = "Poe2LiteOverlayLogin";
+const WINDOW_TITLE: &str = "Вход в аккаунт Path of Exile";
 const TIMER_POLL: usize = 1;
 const POLL_MS: u32 = 800;
 
 static OPEN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Session token wrapper that redacts debug output and wipes its bytes on drop.
+pub struct Token(String);
+
+impl Token {
+    pub fn new(raw: String) -> Option<Self> {
+        if is_valid_token(&raw) {
+            Some(Self(raw))
+        } else {
+            let mut bad = raw;
+            zeroize(unsafe { bad.as_bytes_mut() });
+            None
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token([redacted])")
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        zeroize(unsafe { self.0.as_bytes_mut() });
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginError {
@@ -104,6 +139,67 @@ fn split_url(url: &str) -> Option<(&str, &str)> {
         .next()
         .unwrap_or("");
     (!host.is_empty()).then_some((host, path))
+}
+
+/// Domains allowed for top-level navigation inside the login window
+/// (Path of Exile, supported OAuth providers, and anti-bot challenges).
+fn host_matches(host: &str, domain: &str) -> bool {
+    let h = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    h == domain || h.ends_with(&format!(".{domain}"))
+}
+
+pub fn is_allowed_login_url(url: &str) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    let Some((host, _)) = split_url(url) else {
+        return false;
+    };
+    const ALLOWED: [&str; 17] = [
+        "pathofexile.com",
+        "poecdn.com",
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamstatic.com",
+        "epicgames.com",
+        "live.com",
+        "microsoft.com",
+        "microsoftonline.com",
+        "xbox.com",
+        "xboxlive.com",
+        "playstation.com",
+        "sonyentertainmentnetwork.com",
+        "sony.com",
+        "cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+    ];
+    ALLOWED.iter().any(|d| host_matches(host, d))
+}
+
+/// Safe `https://` URL check before handing off external links to the system browser.
+fn is_safe_external_https(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= 2048
+        && url
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\'))
+}
+
+fn open_in_browser(url: &str) {
+    if !is_safe_external_https(url) {
+        return;
+    }
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Paths where the user is still logging in, doing OAuth, or passing a check.
@@ -207,49 +303,96 @@ fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn persist_allowed(cache: &Path, dir: &Path) -> bool {
+    cache != dir
+}
+
+/// True when `store::cache()` is separate from `store::dir()` (Documents/OneDrive),
+/// or during tests where both point to the isolated temp test directory.
+pub fn can_persist() -> bool {
+    cfg!(test) || persist_allowed(store::cache(), store::dir())
+}
+
 fn auth_path() -> PathBuf {
     store::cache().join(FILE)
 }
 
+fn temp_profile_root() -> PathBuf {
+    std::env::temp_dir().join("poe2-lite-overlay")
+}
+
+fn profile_root() -> PathBuf {
+    if can_persist() {
+        store::cache().clone()
+    } else {
+        temp_profile_root()
+    }
+}
+
 /// Loads and decrypts the saved `POESESSID`, if any.
-pub fn load() -> Option<String> {
+pub fn load() -> Option<Token> {
+    if !can_persist() {
+        return None;
+    }
     let cipher = fs::read(auth_path()).ok()?;
-    let plain = unprotect(&cipher)?;
-    let token = String::from_utf8(plain).ok()?;
-    is_valid_token(&token).then_some(token)
+    let mut plain = unprotect(&cipher)?;
+    let raw = match String::from_utf8(std::mem::take(&mut plain)) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            zeroize(&mut bad);
+            return None;
+        }
+    };
+    Token::new(raw)
 }
 
 /// Encrypts `token` with Windows DPAPI and writes it atomically to cache.
-pub fn save(token: &str) -> io::Result<()> {
-    if !is_valid_token(token) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid session token",
-        ));
+/// Returns `Ok(false)` when `%LOCALAPPDATA%` is unavailable (so nothing is ever
+/// written into Documents/OneDrive; the session stays in memory only).
+pub fn save(token: &Token) -> io::Result<bool> {
+    if !can_persist() {
+        return Ok(false);
     }
-    let cipher = protect(token.as_bytes())?;
+    let cipher = protect(token.as_str().as_bytes())?;
     let path = auth_path();
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, cipher)?;
-    fs::rename(tmp, path)
+    fs::rename(tmp, path)?;
+    Ok(true)
 }
 
 /// Removes the saved session token and any leftover temporary WebView2 profiles.
 pub fn clear() {
-    let _ = fs::remove_file(auth_path());
+    if can_persist() {
+        let _ = fs::remove_file(auth_path());
+    }
     cleanup_stale_profiles();
+}
+
+/// Best-effort server-side `/logout` in the background so `POESESSID` is
+/// invalidated on `pathofexile.com` as well as removed locally.
+pub fn revoke_async(lang: Lang, token: Token) {
+    thread::spawn(move || {
+        if let Ok(http) = Client::new() {
+            let _ = http.get_auth(lang.host(), "/logout", Some(token.as_str()));
+        }
+        drop(token);
+    });
 }
 
 /// Deletes temporary WebView2 login folders left behind if a previous process
 /// exited while Edge was still releasing handles.
 pub fn cleanup_stale_profiles() {
-    let Ok(entries) = fs::read_dir(store::cache()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(PROFILE_PREFIX) {
-            let _ = fs::remove_dir_all(entry.path());
+    for root in [store::cache().clone(), temp_profile_root()] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(PROFILE_PREFIX) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -318,12 +461,28 @@ const IID_CTRL_COMPLETED: Guid = Guid {
     data4: [0x81, 0x27, 0xC9, 0xF5, 0xBD, 0xE7, 0xF6, 0x8C],
 };
 
+// {9ADBE429-F36D-432B-9DDC-F8881FBD76E3}
+const IID_NAV_STARTING: Guid = Guid {
+    data1: 0x9ADB_E429,
+    data2: 0xF36D,
+    data3: 0x432B,
+    data4: [0x9D, 0xDC, 0xF8, 0x88, 0x1F, 0xBD, 0x76, 0xE3],
+};
+
 // {D33A35BF-1C49-4F98-93AB-006E0533FE1C}
 const IID_NAV_COMPLETED: Guid = Guid {
     data1: 0xD33A_35BF,
     data2: 0x1C49,
     data3: 0x4F98,
     data4: [0x93, 0xAB, 0x00, 0x6E, 0x05, 0x33, 0xFE, 0x1C],
+};
+
+// {D4C185FE-C81C-4989-97AF-2D3FA7AB5651}
+const IID_NEW_WINDOW_REQUESTED: Guid = Guid {
+    data1: 0xD4C1_85FE,
+    data2: 0xC81C,
+    data3: 0x4989,
+    data4: [0x97, 0xAF, 0x2D, 0x3F, 0xA7, 0xAB, 0x56, 0x51],
 };
 
 // {5A4F5069-5C15-47C3-8646-F4DE1C116670}
@@ -357,8 +516,17 @@ const CTRL_GET_CORE_WEBVIEW2: usize = 25;
 const WV_GET_SETTINGS: usize = 3;
 const WV_GET_SOURCE: usize = 4;
 const WV_NAVIGATE: usize = 5;
+const WV_ADD_NAV_STARTING: usize = 7;
 const WV_ADD_NAV_COMPLETED: usize = 15;
 const WV_EXECUTE_SCRIPT: usize = 29;
+const WV_ADD_NEW_WINDOW_REQUESTED: usize = 44;
+
+const NAV_ARGS_GET_URI: usize = 3;
+const NAV_ARGS_GET_IS_USER_INITIATED: usize = 4;
+const NAV_ARGS_PUT_CANCEL: usize = 8;
+
+const NEW_WIN_ARGS_GET_URI: usize = 3;
+const NEW_WIN_ARGS_PUT_HANDLED: usize = 6;
 
 const SETTINGS_PUT_WEB_MESSAGE: usize = 6;
 const SETTINGS_PUT_DEVTOOLS: usize = 12;
@@ -718,7 +886,7 @@ struct LoginState {
     cookie_manager: *mut c_void,
     checking: bool,
     closing: bool,
-    result: Option<Result<String, LoginError>>,
+    result: Option<Result<Token, LoginError>>,
 }
 
 struct ComHandles {
@@ -804,20 +972,34 @@ fn current_source(webview: *mut c_void) -> Option<String> {
     Some(unsafe { take_cotask_string(ptr) })
 }
 
+fn update_window_title(hwnd: HWND, url: &str) {
+    if hwnd.is_null() {
+        return;
+    }
+    let title = match split_url(url) {
+        Some((host, _)) => format!("{WINDOW_TITLE} — {host}"),
+        None => WINDOW_TITLE.to_owned(),
+    };
+    unsafe {
+        SetWindowTextW(hwnd, wide(&title).as_ptr());
+    }
+}
+
 fn check_login_progress(state: &Rc<RefCell<LoginState>>) {
-    let webview = {
+    let (hwnd, webview) = {
         let mut s = state.borrow_mut();
         if s.closing || s.checking || s.webview.is_null() || s.cookie_manager.is_null() {
             return;
         }
         s.checking = true;
-        s.webview
+        (s.hwnd, s.webview)
     };
 
     let Some(url) = current_source(webview) else {
         state.borrow_mut().checking = false;
         return;
     };
+    update_window_title(hwnd, &url);
 
     if is_auth_or_challenge_path(&url) {
         state.borrow_mut().checking = false;
@@ -891,7 +1073,8 @@ fn fetch_session_cookie(state: &Rc<RefCell<LoginState>>, cookie_manager: *mut c_
             };
             let mut s = st.borrow_mut();
             s.checking = false;
-            if let Some(token) = found
+            if let Some(raw) = found
+                && let Some(token) = Token::new(raw)
                 && !s.closing
                 && s.result.is_none()
             {
@@ -1077,7 +1260,7 @@ fn create_login_window() -> Result<HWND, LoginError> {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Вход в аккаунт Path of Exile").as_ptr(),
+            wide(WINDOW_TITLE).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             x,
             y,
@@ -1105,13 +1288,13 @@ fn create_login_window() -> Result<HWND, LoginError> {
 /// wipes the temporary browser profile.
 ///
 /// Must be called on a dedicated worker thread (runs its own STA message loop).
-pub fn login(lang: Lang) -> Result<String, LoginError> {
+pub fn login(lang: Lang) -> Result<Token, LoginError> {
     let loader = WebViewLoader::load()?;
     let host = lang.host();
     let start_url = format!("https://{host}/login");
 
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let profile_dir = store::cache().join(format!("{PROFILE_PREFIX}{}-{seq}", std::process::id()));
+    let profile_dir = profile_root().join(format!("{PROFILE_PREFIX}{}-{seq}", std::process::id()));
     let _ = fs::create_dir_all(&profile_dir);
 
     let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) };
@@ -1139,7 +1322,7 @@ fn run_login_loop(
     loader: &WebViewLoader,
     profile_dir: &Path,
     start_url: String,
-) -> Result<String, LoginError> {
+) -> Result<Token, LoginError> {
     let hwnd = create_login_window()?;
     OPEN_WINDOW.store(hwnd as isize, Ordering::Release);
 
@@ -1330,6 +1513,81 @@ fn attach_controller(state: &Rc<RefCell<LoginState>>, ctrl: *mut c_void) -> Resu
         put_vis(ctrl, 1);
     }
 
+    // Restrict top-level navigation to official sign-in / OAuth domains and
+    // show the active host in the window title bar.
+    let st_start = Rc::clone(state);
+    let nav_start_handler =
+        ComHandler::<*mut c_void, *mut c_void>::create(IID_NAV_STARTING, move |_, args| {
+            if args.is_null() {
+                return S_OK;
+            }
+            let mut uri_ptr: *mut u16 = null_mut();
+            let hr = unsafe {
+                let get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    transmute(vtable(args, NAV_ARGS_GET_URI));
+                get_uri(args, &raw mut uri_ptr)
+            };
+            if hr < 0 || uri_ptr.is_null() {
+                return S_OK;
+            }
+            let uri = unsafe { take_cotask_string(uri_ptr) };
+            if is_allowed_login_url(&uri) {
+                let hwnd = st_start.borrow().hwnd;
+                update_window_title(hwnd, &uri);
+            } else {
+                unsafe {
+                    let put_cancel: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                        transmute(vtable(args, NAV_ARGS_PUT_CANCEL));
+                    put_cancel(args, 1);
+                    let mut user_init = 0i32;
+                    let get_user: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                        transmute(vtable(args, NAV_ARGS_GET_IS_USER_INITIATED));
+                    if get_user(args, &raw mut user_init) >= 0 && user_init != 0 {
+                        open_in_browser(&uri);
+                    }
+                }
+            }
+            S_OK
+        });
+
+    // Keep popups controlled: allowed login URLs navigate inside this window,
+    // while unrelated external links open in the user's normal browser.
+    let st_popup = Rc::clone(state);
+    let popup_handler =
+        ComHandler::<*mut c_void, *mut c_void>::create(IID_NEW_WINDOW_REQUESTED, move |_, args| {
+            if args.is_null() {
+                return S_OK;
+            }
+            let mut uri_ptr: *mut u16 = null_mut();
+            let hr = unsafe {
+                let get_uri: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    transmute(vtable(args, NEW_WIN_ARGS_GET_URI));
+                get_uri(args, &raw mut uri_ptr)
+            };
+            unsafe {
+                let put_handled: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                    transmute(vtable(args, NEW_WIN_ARGS_PUT_HANDLED));
+                put_handled(args, 1);
+            }
+            if hr < 0 || uri_ptr.is_null() {
+                return S_OK;
+            }
+            let uri = unsafe { take_cotask_string(uri_ptr) };
+            if is_allowed_login_url(&uri) {
+                let wv = st_popup.borrow().webview;
+                if !wv.is_null() {
+                    unsafe {
+                        let nav: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+                            transmute(vtable(wv, WV_NAVIGATE));
+                        nav(wv, wide(&uri).as_ptr());
+                    }
+                }
+            } else {
+                open_in_browser(&uri);
+            }
+            S_OK
+        });
+
     // Listen to navigation completion to detect post-login redirect immediately.
     let st_nav = Rc::clone(state);
     let nav_handler =
@@ -1339,6 +1597,16 @@ fn attach_controller(state: &Rc<RefCell<LoginState>>, ctrl: *mut c_void) -> Resu
         });
     let mut token = 0i64;
     unsafe {
+        let add_start: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32 =
+            transmute(vtable(webview, WV_ADD_NAV_STARTING));
+        add_start(webview, nav_start_handler, &raw mut token);
+        com_release(nav_start_handler);
+
+        let add_popup: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32 =
+            transmute(vtable(webview, WV_ADD_NEW_WINDOW_REQUESTED));
+        add_popup(webview, popup_handler, &raw mut token);
+        com_release(popup_handler);
+
         let add_nav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> i32 =
             transmute(vtable(webview, WV_ADD_NAV_COMPLETED));
         add_nav(webview, nav_handler, &raw mut token);
@@ -1375,12 +1643,44 @@ mod tests {
     #[test]
     fn save_load_clear_roundtrip() {
         clear();
-        assert_eq!(load(), None);
-        let token = "abcdef0123456789abcdef0123456789";
-        save(token).expect("save");
-        assert_eq!(load().as_deref(), Some(token));
+        assert!(load().is_none());
+        let raw = "abcdef0123456789abcdef0123456789";
+        let token = Token::new(raw.into()).expect("valid token");
+        assert_eq!(format!("{token:?}"), "Token([redacted])");
+        assert!(save(&token).expect("save"));
+        assert_eq!(load().as_ref().map(Token::as_str), Some(raw));
         clear();
-        assert_eq!(load(), None);
+        assert!(load().is_none());
+
+        assert!(persist_allowed(
+            Path::new("C:\\Users\\a\\AppData\\Local\\poe2-lite-overlay"),
+            Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay")
+        ));
+        assert!(!persist_allowed(
+            Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay"),
+            Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay")
+        ));
+    }
+
+    #[test]
+    fn allowed_login_urls_restrict_to_sign_in_domains() {
+        assert!(is_allowed_login_url("about:blank"));
+        assert!(is_allowed_login_url("https://ru.pathofexile.com/login"));
+        assert!(is_allowed_login_url(
+            "https://steamcommunity.com/openid/login"
+        ));
+        assert!(is_allowed_login_url("https://store.steampowered.com/login"));
+        assert!(is_allowed_login_url("https://www.epicgames.com/id/login"));
+        assert!(is_allowed_login_url("https://login.live.com/oauth20"));
+        assert!(is_allowed_login_url(
+            "https://challenges.cloudflare.com/turnstile"
+        ));
+
+        assert!(!is_allowed_login_url("http://ru.pathofexile.com/login"));
+        assert!(!is_allowed_login_url("https://evil.example.com/login"));
+        assert!(!is_allowed_login_url("https://evilpathofexile.com/login"));
+        assert!(!is_allowed_login_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_login_url("javascript:alert(1)"));
     }
 
     #[test]
@@ -1542,7 +1842,8 @@ mod tests {
                                         );
                                         let got = extract_poesessid(list);
                                         assert_eq!(got.as_deref(), Some(synthetic));
-                                        st4.borrow_mut().result = Some(Ok("ok".into()));
+                                        st4.borrow_mut().result =
+                                            Some(Ok(Token::new(synthetic.into()).unwrap()));
                                         let hwnd = st4.borrow().hwnd;
                                         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
                                         S_OK
@@ -1610,7 +1911,15 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(state.borrow_mut().result.take(), Some(Ok("ok".into())));
+        assert_eq!(
+            state
+                .borrow_mut()
+                .result
+                .take()
+                .and_then(Result::ok)
+                .map(|t| t.as_str().to_owned()),
+            Some("0123456789abcdef0123456789abcdef".to_owned())
+        );
         assert!(!profile.exists(), "temp WebView2 profile must be removed");
     }
 }

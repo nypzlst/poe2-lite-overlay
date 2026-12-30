@@ -106,7 +106,7 @@ pub fn run(http: &Client) -> Result<Option<String>, String> {
     if numbers(&release.version) <= numbers(VERSION) {
         return Ok(None);
     }
-    let file = http.get(SITE, &release.path)?;
+    let file = http.get_limit(SITE, &release.path, MAX_SIZE as usize)?;
     if file.status != 200 {
         return Err(format!("файл не скачался, GitHub ответил {}", file.status));
     }

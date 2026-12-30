@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::auth::{self, LoginError};
+use crate::auth::{self, LoginError, Token};
 use crate::config::{Config, Slot};
 use crate::deals::{Deals, Step};
 use crate::guide::{self, Changes, Shelf, State};
@@ -74,7 +74,8 @@ pub enum Action {
 
 enum Job {
     Dictionaries(Lang),
-    Session(Option<String>),
+    Session(Option<Token>),
+    Logout(Lang),
     Search {
         id: u64,
         league: String,
@@ -91,7 +92,7 @@ enum Reply {
     Leagues(Result<Vec<String>, String>),
     Searched(u64, Result<Found, Error>),
     Lots(Result<Found, Error>),
-    LoggedIn(Result<String, LoginError>),
+    LoggedIn(Result<Token, LoginError>),
     Rates(Result<Rates, String>),
     Icon(Loaded),
     /// How many pictures of currency have arrived, out of how many.
@@ -105,7 +106,11 @@ enum Reply {
 pub enum Auth {
     SignedOut,
     LoggingIn,
-    SignedIn,
+    /// `saved == false` when `%LOCALAPPDATA%` is unavailable and the session is
+    /// kept in memory only so nothing ever lands in Documents/OneDrive.
+    SignedIn {
+        saved: bool,
+    },
     Expired,
     NoRuntime,
     Failed(String),
@@ -239,9 +244,10 @@ impl App {
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
         auth::cleanup_stale_profiles();
+        store::prune_old_pictures();
         let saved_session = auth::load();
         let auth_state = if saved_session.is_some() {
-            Auth::SignedIn
+            Auth::SignedIn { saved: true }
         } else {
             Auth::SignedOut
         };
@@ -338,8 +344,8 @@ impl App {
                 }
                 Reply::LoggedIn(r) => match r {
                     Ok(token) => match auth::save(&token) {
-                        Ok(()) => {
-                            self.auth = Auth::SignedIn;
+                        Ok(saved) => {
+                            self.auth = Auth::SignedIn { saved };
                             let _ = self.jobs.send(Job::Session(Some(token)));
                             if let Some(c) = &mut self.check
                                 && matches!(c.look, Look::Idle | Look::Failed(_))
@@ -354,7 +360,7 @@ impl App {
                     },
                     Err(LoginError::Cancelled) => {
                         self.auth = if auth::load().is_some() {
-                            Auth::SignedIn
+                            Auth::SignedIn { saved: true }
                         } else {
                             Auth::SignedOut
                         };
@@ -433,7 +439,7 @@ impl App {
     }
 
     pub fn logged_in(&self) -> bool {
-        self.auth == Auth::SignedIn
+        matches!(self.auth, Auth::SignedIn { .. })
     }
 
     pub fn start_login(&mut self) {
@@ -454,7 +460,7 @@ impl App {
         auth::cancel_open_login();
         auth::clear();
         self.auth = Auth::SignedOut;
-        let _ = self.jobs.send(Job::Session(None));
+        let _ = self.jobs.send(Job::Logout(self.cfg.lang));
     }
 
     pub fn retry_dictionaries(&mut self) {
@@ -1038,6 +1044,12 @@ fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + 
             }
             (Ok(_), Job::Session(tok)) => {
                 site.set_session(tok);
+                vec![]
+            }
+            (_, Job::Logout(lang)) => {
+                if let Some(tok) = site.take_session() {
+                    auth::revoke_async(lang, tok);
+                }
                 vec![]
             }
             (Ok(c), Job::Search { id, league, body }) => {

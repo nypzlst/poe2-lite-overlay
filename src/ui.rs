@@ -3020,15 +3020,18 @@ fn settings(ui: &mut Ui, app: &mut App) {
                     }
                 });
             }
-            Auth::SignedIn => {
+            Auth::SignedIn { saved } => {
                 ui.label(
                     RichText::new("Вход выполнен · лимит фильтров снят")
                         .size(13.0)
                         .color(GOOD),
                 );
-                ui.label(small(
-                    "Сессия зашифрована Windows и хранится только на этом ПК.",
-                ));
+                let note = if *saved {
+                    "Сессия зашифрована Windows и хранится только на этом ПК."
+                } else {
+                    "Сессия хранится только в памяти до закрытия программы."
+                };
+                ui.label(small(note));
                 if ui.button("Выйти из аккаунта").clicked() {
                     app.logout();
                 }

@@ -16,6 +16,7 @@ use crate::statdb::{Db, Groups, RawItem, RawStat, RawStatic};
 use crate::vision::Picture;
 
 const DICT_AGE: Duration = Duration::from_secs(24 * 3600);
+const SHOT_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
 
 const CONFIG: &str = "config.json";
 const NAME: &str = "poe2-lite-overlay";
@@ -161,6 +162,18 @@ pub fn save_picture(name: &str, p: &Picture) -> io::Result<()> {
     }
     b.extend(p.pixels.iter().flat_map(|c| c.to_le_bytes()));
     fs::write(cache().join(name), b)
+}
+
+/// Removes an old diagnostic screenshot so unrelated windows captured on top of
+/// the game do not sit on disk indefinitely.
+pub fn prune_old_pictures() {
+    let path = cache().join("last-shot.bmp");
+    if let Ok(m) = fs::metadata(&path)
+        && let Ok(t) = m.modified()
+        && t.elapsed().unwrap_or_default() > SHOT_AGE
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn fresh(name: &str) -> bool {

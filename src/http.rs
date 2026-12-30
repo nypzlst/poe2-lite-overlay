@@ -8,6 +8,8 @@ use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 const AGENT: &str = concat!("poe2-lite-overlay/", env!("CARGO_PKG_VERSION"));
+/// Default upper bound on HTTP response bodies (dictionaries, searches, rates).
+pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Response {
     pub status: u32,
@@ -80,7 +82,11 @@ impl Client {
     }
 
     pub fn get(&self, host: &str, path: &str) -> Result<Response, String> {
-        self.send("GET", host, path, None, None)
+        self.send("GET", host, path, None, None, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn get_limit(&self, host: &str, path: &str, max_bytes: usize) -> Result<Response, String> {
+        self.send("GET", host, path, None, None, max_bytes)
     }
 
     pub fn get_auth(
@@ -89,11 +95,11 @@ impl Client {
         path: &str,
         session: Option<&str>,
     ) -> Result<Response, String> {
-        self.send("GET", host, path, None, session)
+        self.send("GET", host, path, None, session, DEFAULT_MAX_BYTES)
     }
 
     pub fn post_json(&self, host: &str, path: &str, body: &str) -> Result<Response, String> {
-        self.send("POST", host, path, Some(body), None)
+        self.send("POST", host, path, Some(body), None, DEFAULT_MAX_BYTES)
     }
 
     pub fn post_json_auth(
@@ -103,7 +109,7 @@ impl Client {
         body: &str,
         session: Option<&str>,
     ) -> Result<Response, String> {
-        self.send("POST", host, path, Some(body), session)
+        self.send("POST", host, path, Some(body), session, DEFAULT_MAX_BYTES)
     }
 
     fn send(
@@ -113,6 +119,7 @@ impl Client {
         path: &str,
         body: Option<&str>,
         session: Option<&str>,
+        max_bytes: usize,
     ) -> Result<Response, String> {
         unsafe {
             let conn = Handle::new(WinHttpConnect(self.session.0, wide(host).as_ptr(), 443, 0))?;
@@ -175,6 +182,14 @@ impl Client {
                 &mut size,
                 null_mut(),
             );
+            let hdrs = headers(&req);
+            if let Some(cl) = hdrs
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                && cl > max_bytes as u64
+            {
+                return Err("ответ сервера слишком большой".into());
+            }
             let mut out = Vec::new();
             loop {
                 let mut avail = 0u32;
@@ -185,6 +200,10 @@ impl Client {
                     break;
                 }
                 let at = out.len();
+                let next = at.checked_add(avail as usize);
+                if next.is_none_or(|n| n > max_bytes) {
+                    return Err("ответ сервера слишком большой".into());
+                }
                 out.resize(at + avail as usize, 0);
                 let mut read = 0u32;
                 if WinHttpReadData(req.0, out[at..].as_mut_ptr().cast(), avail, &mut read) == 0 {
@@ -194,7 +213,7 @@ impl Client {
             }
             Ok(Response {
                 status,
-                headers: headers(&req),
+                headers: hdrs,
                 body: out,
             })
         }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::Token;
 use crate::http::{Client, Response, encode};
 use crate::lang::Lang;
 
@@ -204,7 +205,7 @@ fn parse_rules(spec: &str) -> Vec<Rule> {
 
 pub struct Trade {
     pub lang: Lang,
-    pub session: Option<String>,
+    pub session: Option<Token>,
     policies: HashMap<&'static str, Policy>,
     /// Questions with more lots than the site sorts.
     crowded: Vec<Value>,
@@ -245,9 +246,14 @@ struct SearchReply {
 }
 
 impl Trade {
-    pub fn set_session(&mut self, session: Option<String>) {
+    pub fn set_session(&mut self, session: Option<Token>) {
         self.session = session;
         self.crowded.clear();
+    }
+
+    pub fn take_session(&mut self) -> Option<Token> {
+        self.crowded.clear();
+        self.session.take()
     }
 
     fn guarded(
@@ -266,7 +272,7 @@ impl Trade {
             std::thread::sleep(wait);
         }
         let has_session = self.session.is_some();
-        let r = call(self.session.as_deref())?;
+        let r = call(self.session.as_ref().map(Token::as_str))?;
         p.learn(&r, Instant::now());
         match r.status {
             200 => Ok(r.body),
@@ -308,10 +314,14 @@ impl Trade {
         items: &[String],
         patient: bool,
     ) -> Result<Vec<Listing>, Error> {
+        let safe = safe_fetch_ids(items);
+        if safe.is_empty() {
+            return Ok(vec![]);
+        }
         let host = self.lang.host();
         let path = format!(
             "/api/trade2/fetch/{}?query={}&realm=poe2",
-            items.join(","),
+            safe.join(","),
             encode(id)
         );
         let raw = self.guarded("fetch", patient, |s| http.get_auth(host, &path, s))?;
@@ -425,6 +435,19 @@ fn lately(body: &Value, age: &str) -> Value {
     let mut b = body.clone();
     b["query"]["filters"]["trade_filters"]["filters"]["indexed"] = json!({"option": age});
     b
+}
+
+fn safe_fetch_ids(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(|id| encode(id))
+        .collect()
 }
 
 fn site_full_message(body: &[u8]) -> Option<String> {
@@ -622,6 +645,18 @@ mod tests {
             "Запрос слишком сложный. Авторизация увеличит данный лимит."
         ));
         assert!(!says_login_for_limit("Invalid query"));
+    }
+
+    #[test]
+    fn fetch_ids_reject_path_injection() {
+        let ids = vec![
+            "abc123DEF".into(),
+            "../evil?x=1".into(),
+            "good_id-2".into(),
+            "bad/id".into(),
+            String::new(),
+        ];
+        assert_eq!(safe_fetch_ids(&ids), vec!["abc123DEF", "good_id-2"]);
     }
 
     #[test]

@@ -147,7 +147,7 @@ fn png(http: &Client, path: &str) -> Result<Option<Vec<u8>>, String> {
     if !path.starts_with("/gen/image/") {
         return Ok(None);
     }
-    let r = http.get(HOST, path)?;
+    let r = http.get_limit(HOST, path, MAX_BYTES)?;
     match r.status {
         200 => {
             let ok = r.body.len() <= MAX_BYTES && r.body.starts_with(b"\x89PNG");

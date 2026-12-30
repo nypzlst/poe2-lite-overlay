@@ -9,10 +9,11 @@ fn main() {
         let same = args.next().as_deref() == Some(update::VERSION);
         std::process::exit(i32::from(!same));
     }
-    // There is no console: leave the reason of a crash next to the settings.
+    // There is no console: leave the reason of a crash in the local cache
+    // (not Documents, so paths with the user name stay out of OneDrive).
     std::panic::set_hook(Box::new(|p| {
         let _ = std::fs::write(
-            poe2_lite_overlay::store::dir().join("crash.log"),
+            poe2_lite_overlay::store::cache().join("crash.log"),
             p.to_string(),
         );
     }));
