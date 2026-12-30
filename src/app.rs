@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::auth::{self, LoginError};
 use crate::config::{Config, Slot};
 use crate::deals::{Deals, Step};
 use crate::guide::{self, Changes, Shelf, State};
@@ -73,6 +74,7 @@ pub enum Action {
 
 enum Job {
     Dictionaries(Lang),
+    Session(Option<String>),
     Search {
         id: u64,
         league: String,
@@ -89,6 +91,7 @@ enum Reply {
     Leagues(Result<Vec<String>, String>),
     Searched(u64, Result<Found, Error>),
     Lots(Result<Found, Error>),
+    LoggedIn(Result<String, LoginError>),
     Rates(Result<Rates, String>),
     Icon(Loaded),
     /// How many pictures of currency have arrived, out of how many.
@@ -96,6 +99,16 @@ enum Reply {
     Book(Result<Book, String>),
     Names(Lang, Result<Box<Names>, String>),
     Updated(Result<Option<String>, String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Auth {
+    SignedOut,
+    LoggingIn,
+    SignedIn,
+    Expired,
+    NoRuntime,
+    Failed(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -121,6 +134,9 @@ impl Look {
         match r {
             Ok(f) => Self::Done(f),
             Err(Error::Wait(s)) => Self::Wait(Instant::now() + Duration::from_secs(s)),
+            Err(Error::SessionExpired) => {
+                Self::Failed("Сессия на сайте торговли истекла — войди снова в Настройках.".into())
+            }
             Err(Error::Other(e)) => Self::Failed(e),
         }
     }
@@ -173,6 +189,7 @@ pub struct App {
     pub icons: Icons,
     pub update: Update,
     update_time: Option<Instant>,
+    pub auth: Auth,
     pub lots: Look,
     pub rate_filter: String,
     /// Waiting for a new key combination for this slot.
@@ -221,6 +238,16 @@ impl App {
         let rates = Rates::cached();
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
+        auth::cleanup_stale_profiles();
+        let saved_session = auth::load();
+        let auth_state = if saved_session.is_some() {
+            Auth::SignedIn
+        } else {
+            Auth::SignedOut
+        };
+        if let Some(tok) = saved_session {
+            let _ = jobs.send(Job::Session(Some(tok)));
+        }
         let _ = jobs.send(Job::Dictionaries(cfg.lang));
         Self {
             first_run,
@@ -250,6 +277,7 @@ impl App {
             icons,
             update: Update::Unknown,
             update_time: None,
+            auth: auth_state,
             lots: Look::Idle,
             rate_filter: String::new(),
             rebinding: None,
@@ -297,6 +325,10 @@ impl App {
                 }
                 Reply::Leagues(Err(e)) => self.db_error = Some(e),
                 Reply::Searched(id, r) => {
+                    if matches!(r, Err(Error::SessionExpired)) {
+                        auth::clear();
+                        self.auth = Auth::Expired;
+                    }
                     if let Some(c) = self.check.as_mut().filter(|c| c.id == id) {
                         c.look = Look::from(r);
                         if std::mem::take(&mut c.add) {
@@ -304,6 +336,32 @@ impl App {
                         }
                     }
                 }
+                Reply::LoggedIn(r) => match r {
+                    Ok(token) => match auth::save(&token) {
+                        Ok(()) => {
+                            self.auth = Auth::SignedIn;
+                            let _ = self.jobs.send(Job::Session(Some(token)));
+                            if let Some(c) = &mut self.check
+                                && matches!(c.look, Look::Idle | Look::Failed(_))
+                            {
+                                c.search = Search::for_item(&c.item, self.cfg.min_percent, true);
+                                c.look = Look::Idle;
+                            }
+                        }
+                        Err(e) => {
+                            self.auth = Auth::Failed(format!("Не удалось сохранить сессию: {e}"));
+                        }
+                    },
+                    Err(LoginError::Cancelled) => {
+                        self.auth = if auth::load().is_some() {
+                            Auth::SignedIn
+                        } else {
+                            Auth::SignedOut
+                        };
+                    }
+                    Err(LoginError::NoRuntime) => self.auth = Auth::NoRuntime,
+                    Err(LoginError::Failed(e)) => self.auth = Auth::Failed(e),
+                },
                 Reply::Icon(i) => self.icons.put(i),
                 Reply::Pictures(n, of) => self.book_busy = Some((n, of)),
                 Reply::Book(r) => {
@@ -341,7 +399,13 @@ impl App {
                         Err(e) => Update::Failed(e),
                     }
                 }
-                Reply::Lots(r) => self.lots = Look::from(r),
+                Reply::Lots(r) => {
+                    if matches!(r, Err(Error::SessionExpired)) {
+                        auth::clear();
+                        self.auth = Auth::Expired;
+                    }
+                    self.lots = Look::from(r);
+                }
                 Reply::Rates(r) => {
                     self.rates_busy = false;
                     match r {
@@ -366,6 +430,31 @@ impl App {
             }
         }
         any
+    }
+
+    pub fn logged_in(&self) -> bool {
+        self.auth == Auth::SignedIn
+    }
+
+    pub fn start_login(&mut self) {
+        if self.auth == Auth::LoggingIn {
+            auth::focus_open_login();
+            return;
+        }
+        self.auth = Auth::LoggingIn;
+        let (lang, out, wake) = (self.cfg.lang, self.reply_to.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let r = auth::login(lang);
+            let _ = out.send(Reply::LoggedIn(r));
+            wake();
+        });
+    }
+
+    pub fn logout(&mut self) {
+        auth::cancel_open_login();
+        auth::clear();
+        self.auth = Auth::SignedOut;
+        let _ = self.jobs.send(Job::Session(None));
     }
 
     pub fn retry_dictionaries(&mut self) {
@@ -491,7 +580,7 @@ impl App {
         if is_waystone {
             self.remember_waystone(&item);
         }
-        let search = Search::new(&item, self.cfg.min_percent);
+        let search = Search::for_item(&item, self.cfg.min_percent, self.logged_in());
         self.check = Some(Check {
             id: self.next_id,
             item,
@@ -946,6 +1035,10 @@ fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + 
                     Reply::Leagues(store::leagues(c, lang)),
                     Reply::Db(store::load_db(c, lang).map(Arc::new)),
                 ]
+            }
+            (Ok(_), Job::Session(tok)) => {
+                site.set_session(tok);
+                vec![]
             }
             (Ok(c), Job::Search { id, league, body }) => {
                 vec![Reply::Searched(id, site.price_check(c, &league, &body))]

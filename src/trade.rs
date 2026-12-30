@@ -15,6 +15,8 @@ const PAGE: usize = 10;
 pub enum Error {
     /// The site asked to wait this many seconds.
     Wait(u64),
+    /// The saved trade session (`POESESSID`) is no longer accepted.
+    SessionExpired,
     Other(String),
 }
 
@@ -51,13 +53,13 @@ struct Rule {
     period: Duration,
 }
 
-struct Policy {
+struct Bucket {
     rules: Vec<Rule>,
     hits: VecDeque<Instant>,
     blocked: Option<Instant>,
 }
 
-impl Policy {
+impl Bucket {
     fn new(spec: &str) -> Self {
         Self {
             rules: parse_rules(spec),
@@ -100,17 +102,19 @@ impl Policy {
         wait
     }
 
-    fn learn(&mut self, r: &Response, now: Instant) {
-        self.hits.push_back(now);
-        let header = |n: &str| r.headers.get(n).map(String::as_str);
-        if let Some(spec) = header("x-rate-limit-ip") {
+    fn learn_headers(&mut self, spec: Option<&str>, state: Option<&str>, now: Instant) {
+        if let Some(spec) = spec {
             let rules = parse_rules(spec);
             if !rules.is_empty() {
                 self.rules = rules;
             }
         }
+        if self.rules.is_empty() {
+            return;
+        }
+        self.hits.push_back(now);
         // Requests from the browser count too: trust the site's own counter.
-        if let Some(state) = header("x-rate-limit-ip-state") {
+        if let Some(state) = state {
             let mut shorter = Duration::ZERO;
             for (rule, s) in self.rules.iter().zip(state.split(',')) {
                 let mut n = s.split(':').filter_map(|x| x.parse::<u64>().ok());
@@ -135,12 +139,52 @@ impl Policy {
             }
             self.hits.make_contiguous().sort_unstable();
         }
+    }
+
+    fn block(&mut self, secs: u64, now: Instant) {
+        let until = now + Duration::from_secs(secs);
+        self.blocked = Some(self.blocked.map_or(until, |b| b.max(until)));
+    }
+}
+
+struct Policy {
+    ip: Bucket,
+    account: Bucket,
+}
+
+impl Policy {
+    fn new(spec: &str) -> Self {
+        Self {
+            ip: Bucket::new(spec),
+            account: Bucket::new(""),
+        }
+    }
+
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.ip.wait(now).max(self.account.wait(now))
+    }
+
+    fn learn(&mut self, r: &Response, now: Instant) {
+        let header = |n: &str| r.headers.get(n).map(String::as_str);
+        self.ip.learn_headers(
+            header("x-rate-limit-ip"),
+            header("x-rate-limit-ip-state"),
+            now,
+        );
+        if header("x-rate-limit-account").is_some()
+            || header("x-rate-limit-account-state").is_some()
+        {
+            self.account.learn_headers(
+                header("x-rate-limit-account"),
+                header("x-rate-limit-account-state"),
+                now,
+            );
+        }
         if r.status == 429 {
             let s = header("retry-after")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60);
-            let until = now + Duration::from_secs(s);
-            self.blocked = Some(self.blocked.map_or(until, |b| b.max(until)));
+            self.ip.block(s, now);
         }
     }
 }
@@ -160,6 +204,7 @@ fn parse_rules(spec: &str) -> Vec<Rule> {
 
 pub struct Trade {
     pub lang: Lang,
+    pub session: Option<String>,
     policies: HashMap<&'static str, Policy>,
     /// Questions with more lots than the site sorts.
     crowded: Vec<Value>,
@@ -179,6 +224,7 @@ impl Default for Trade {
         ]);
         Self {
             lang: Lang::default(),
+            session: None,
             policies,
             crowded: vec![],
         }
@@ -199,11 +245,16 @@ struct SearchReply {
 }
 
 impl Trade {
+    pub fn set_session(&mut self, session: Option<String>) {
+        self.session = session;
+        self.crowded.clear();
+    }
+
     fn guarded(
         &mut self,
         policy: &'static str,
         patient: bool,
-        call: impl FnOnce() -> Result<Response, String>,
+        call: impl FnOnce(Option<&str>) -> Result<Response, String>,
     ) -> Result<Vec<u8>, Error> {
         let p = self.policies.get_mut(policy).expect("known policy");
         let wait = p.wait(Instant::now());
@@ -214,25 +265,37 @@ impl Trade {
             }
             std::thread::sleep(wait);
         }
-        let r = call()?;
+        let has_session = self.session.is_some();
+        let r = call(self.session.as_deref())?;
         p.learn(&r, Instant::now());
         match r.status {
             200 => Ok(r.body),
+            401 if has_session => {
+                self.session = None;
+                Err(Error::SessionExpired)
+            }
             429 => Err(Error::Wait(p.wait(Instant::now()).as_secs() + 1)),
             403 => Err(Error::Other(
                 "Сайт торговли отклонил запрос (403). Открой поиск в браузере.".into(),
             )),
-            s => Err(Error::Other(
-                site_message(&r.body).unwrap_or(format!("Сайт торговли ответил {s}")),
-            )),
+            s => {
+                let full = site_full_message(&r.body);
+                if has_session && full.as_deref().is_some_and(says_login_for_limit) {
+                    self.session = None;
+                    return Err(Error::SessionExpired);
+                }
+                Err(Error::Other(
+                    site_message(&r.body).unwrap_or(format!("Сайт торговли ответил {s}")),
+                ))
+            }
         }
     }
 
     fn search(&mut self, http: &Client, league: &str, body: &Value) -> Result<SearchReply, Error> {
         let host = self.lang.host();
         let path = format!("/api/trade2/search/poe2/{}", encode(league));
-        let raw = self.guarded("search", false, || {
-            http.post_json(host, &path, &body.to_string())
+        let raw = self.guarded("search", false, |s| {
+            http.post_json_auth(host, &path, &body.to_string(), s)
         })?;
         serde_json::from_slice(&raw)
             .map_err(|e| Error::Other(format!("Непонятный ответ сайта: {e}")))
@@ -251,7 +314,7 @@ impl Trade {
             items.join(","),
             encode(id)
         );
-        let raw = self.guarded("fetch", patient, || http.get(host, &path))?;
+        let raw = self.guarded("fetch", patient, |s| http.get_auth(host, &path, s))?;
         let v: Value = serde_json::from_slice(&raw).map_err(|e| Error::Other(e.to_string()))?;
         Ok(v["result"]
             .as_array()
@@ -364,9 +427,18 @@ fn lately(body: &Value, age: &str) -> Value {
     b
 }
 
-fn site_message(body: &[u8]) -> Option<String> {
+fn site_full_message(body: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(body).ok()?;
-    Some(v["error"]["message"].as_str()?.lines().next()?.to_owned())
+    Some(v["error"]["message"].as_str()?.to_owned())
+}
+
+fn site_message(body: &[u8]) -> Option<String> {
+    Some(site_full_message(body)?.lines().next()?.to_owned())
+}
+
+fn says_login_for_limit(msg: &str) -> bool {
+    let low = msg.to_lowercase();
+    low.contains("logging in will increase") || low.contains("авторизация увеличит")
 }
 
 fn listing(v: &Value) -> Option<Listing> {
@@ -464,10 +536,10 @@ mod tests {
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
         assert!(p.wait(t).is_zero());
-        p.hits.extend([at(0), at(1)]);
+        p.ip.hits.extend([at(0), at(1)]);
         assert_eq!(p.wait(at(2)), Duration::from_secs(8));
         assert!(p.wait(at(10)).is_zero());
-        p.hits.extend([at(20), at(40)]);
+        p.ip.hits.extend([at(20), at(40)]);
         assert_eq!(p.wait(at(41)), Duration::from_secs(19));
     }
 
@@ -487,7 +559,7 @@ mod tests {
             },
             t,
         );
-        assert_eq!(p.rules[0].max, 8);
+        assert_eq!(p.ip.rules[0].max, 8);
         assert!(!p.wait(t).is_zero(), "чужие запросы тоже считаются");
         let headers = HashMap::from([("retry-after".into(), "30".into())]);
         p.learn(
@@ -517,8 +589,39 @@ mod tests {
             },
             t,
         );
-        assert_eq!(p.hits.len(), 12);
+        assert_eq!(p.ip.hits.len(), 12);
         assert!(p.wait(t).is_zero());
+    }
+
+    #[test]
+    fn account_rate_limit_headers_are_obeyed() {
+        let mut p = Policy::new("5:10:60");
+        let t = Instant::now();
+        p.learn(
+            &Response {
+                status: 200,
+                headers: HashMap::from([
+                    ("x-rate-limit-ip".into(), "12:4:60".into()),
+                    ("x-rate-limit-ip-state".into(), "1:4:0".into()),
+                    ("x-rate-limit-account".into(), "5:10:60".into()),
+                    ("x-rate-limit-account-state".into(), "5:10:0".into()),
+                ]),
+                body: vec![],
+            },
+            t,
+        );
+        assert!(p.wait(t) >= Duration::from_secs(9));
+    }
+
+    #[test]
+    fn detects_expired_session_complexity_hints() {
+        assert!(says_login_for_limit(
+            "Query is too complex. Logging in will increase this limit."
+        ));
+        assert!(says_login_for_limit(
+            "Запрос слишком сложный. Авторизация увеличит данный лимит."
+        ));
+        assert!(!says_login_for_limit("Invalid query"));
     }
 
     #[test]

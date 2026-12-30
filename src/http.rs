@@ -80,11 +80,30 @@ impl Client {
     }
 
     pub fn get(&self, host: &str, path: &str) -> Result<Response, String> {
-        self.send("GET", host, path, None)
+        self.send("GET", host, path, None, None)
+    }
+
+    pub fn get_auth(
+        &self,
+        host: &str,
+        path: &str,
+        session: Option<&str>,
+    ) -> Result<Response, String> {
+        self.send("GET", host, path, None, session)
     }
 
     pub fn post_json(&self, host: &str, path: &str, body: &str) -> Result<Response, String> {
-        self.send("POST", host, path, Some(body))
+        self.send("POST", host, path, Some(body), None)
+    }
+
+    pub fn post_json_auth(
+        &self,
+        host: &str,
+        path: &str,
+        body: &str,
+        session: Option<&str>,
+    ) -> Result<Response, String> {
+        self.send("POST", host, path, Some(body), session)
     }
 
     fn send(
@@ -93,6 +112,7 @@ impl Client {
         host: &str,
         path: &str,
         body: Option<&str>,
+        session: Option<&str>,
     ) -> Result<Response, String> {
         unsafe {
             let conn = Handle::new(WinHttpConnect(self.session.0, wide(host).as_ptr(), 443, 0))?;
@@ -105,11 +125,34 @@ impl Client {
                 null(),
                 WINHTTP_FLAG_SECURE,
             ))?;
-            let head = wide(if body.is_some() {
-                "Accept: application/json\r\nContent-Type: application/json"
+            // Only send the session cookie to official pathofexile.com hosts,
+            // keep WinHTTP from caching or mixing cookies on its own, and
+            // disable automatic redirects on authenticated requests so the
+            // session cookie can never be forwarded to another host.
+            let token = session
+                .filter(|t| crate::auth::is_poe_host(host) && crate::auth::is_valid_token(t));
+            if crate::auth::is_poe_host(host) {
+                let mut flags: u32 = WINHTTP_DISABLE_COOKIES;
+                if token.is_some() {
+                    flags |= WINHTTP_DISABLE_REDIRECTS;
+                }
+                WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    (&raw const flags).cast(),
+                    4,
+                );
+            }
+            let mut raw_head = if body.is_some() {
+                "Accept: application/json\r\nContent-Type: application/json".to_owned()
             } else {
-                "Accept: application/json"
-            });
+                "Accept: application/json".to_owned()
+            };
+            if let Some(t) = token {
+                raw_head.push_str("\r\nCookie: POESESSID=");
+                raw_head.push_str(t);
+            }
+            let head = wide(&raw_head);
             let data = body.unwrap_or_default().as_bytes();
             let len = data.len() as u32;
             let ptr = if data.is_empty() {

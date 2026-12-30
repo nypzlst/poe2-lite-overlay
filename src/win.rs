@@ -285,6 +285,7 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         tray(hwnd, NIM_DELETE);
+        crate::auth::cancel_open_login();
         // Drop the worker channels before the process goes away.
         let host = HOST.with(|h| h.borrow_mut().take());
         if host.is_some_and(|h| h.restart)

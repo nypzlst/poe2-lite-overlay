@@ -11,7 +11,7 @@ use egui::{
     TextureHandle, TextureOptions, Ui, vec2,
 };
 
-use crate::app::{Action, App, Check, Look, Tab, Update};
+use crate::app::{Action, App, Auth, Check, Look, Tab, Update};
 use crate::config::Slot;
 use crate::deals::{Deal, Step};
 use crate::guide::{Block, File, Place, State};
@@ -613,15 +613,26 @@ fn price(ui: &mut Ui, app: &mut App) {
                 filters(ui, &mut c.search);
             }
         });
-        if c.search.complexity() > crate::query::BUDGET {
-            ui.label(
-                RichText::new(format!(
-                    "Выбрано слишком много фильтров (лимит сайта без входа — {})",
-                    crate::query::BUDGET
-                ))
-                .size(12.0)
-                .color(GOLD),
-            );
+        let limit = crate::query::budget(app.logged_in());
+        if c.search.complexity() > limit {
+            ui.horizontal(|ui| {
+                let msg = if app.logged_in() {
+                    format!("Выбрано слишком много фильтров (лимит — {limit})")
+                } else {
+                    format!("Слишком много фильтров (лимит без входа — {limit})")
+                };
+                ui.label(RichText::new(msg).size(12.0).color(GOLD));
+                if !app.logged_in() {
+                    let label = if app.auth == Auth::LoggingIn {
+                        "Окно входа"
+                    } else {
+                        "Войти"
+                    };
+                    if ui.button(RichText::new(label).size(12.0)).clicked() {
+                        app.start_login();
+                    }
+                }
+            });
         }
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -650,6 +661,12 @@ fn price(ui: &mut Ui, app: &mut App) {
             }
         });
         results(ui, app, &c.look);
+        if app.auth == Auth::Expired
+            && matches!(c.look, Look::Failed(_))
+            && ui.button("Войти снова").clicked()
+        {
+            app.start_login();
+        }
     }
     app.check = Some(c);
     if search {
@@ -2977,6 +2994,78 @@ fn settings(ui: &mut Ui, app: &mut App) {
             .on_hover_text(DEAL_USE)
             .changed();
         app.cfg.deals_asked |= app.cfg.deals;
+        ui.add_space(6.0);
+        section(ui, "Аккаунт торговли", None);
+        match &app.auth {
+            Auth::SignedOut => {
+                ui.label(small(
+                    "Без входа сайт ограничивает поиск 4 фильтрами. Вход через официальный pathofexile.com снимает лимит.",
+                ));
+                if ui.button("Войти в аккаунт").clicked() {
+                    app.start_login();
+                }
+            }
+            Auth::LoggingIn => {
+                ui.label(
+                    RichText::new("Открыто окно входа pathofexile.com…")
+                        .size(13.0)
+                        .color(GOLD),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Показать окно").clicked() {
+                        crate::auth::focus_open_login();
+                    }
+                    if ui.button("Отмена").clicked() {
+                        crate::auth::cancel_open_login();
+                    }
+                });
+            }
+            Auth::SignedIn => {
+                ui.label(
+                    RichText::new("Вход выполнен · лимит фильтров снят")
+                        .size(13.0)
+                        .color(GOOD),
+                );
+                ui.label(small(
+                    "Сессия зашифрована Windows и хранится только на этом ПК.",
+                ));
+                if ui.button("Выйти из аккаунта").clicked() {
+                    app.logout();
+                }
+            }
+            Auth::Expired => {
+                ui.label(
+                    RichText::new("Сессия истекла — войди снова, чтобы снять лимит фильтров.")
+                        .size(13.0)
+                        .color(GOLD),
+                );
+                if ui.button("Войти снова").clicked() {
+                    app.start_login();
+                }
+            }
+            Auth::NoRuntime => {
+                ui.label(
+                    RichText::new("Не найден компонент Windows Edge WebView2 Runtime.")
+                        .size(13.0)
+                        .color(BAD),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Скачать WebView2").clicked() {
+                        app.actions
+                            .push(Action::Open(crate::auth::RUNTIME_URL.into()));
+                    }
+                    if ui.button("Повторить").clicked() {
+                        app.start_login();
+                    }
+                });
+            }
+            Auth::Failed(e) => {
+                ui.label(RichText::new(e).size(13.0).color(BAD));
+                if ui.button("Повторить вход").clicked() {
+                    app.start_login();
+                }
+            }
+        }
         ui.add_space(6.0);
         section(ui, "Клавиши", None);
         for s in Slot::ALL {

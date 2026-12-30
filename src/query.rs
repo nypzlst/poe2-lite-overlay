@@ -50,9 +50,15 @@ pub struct Search {
 
 /// Maximum query complexity accepted by pathofexile.com without logging in.
 pub const BUDGET: usize = 4;
+/// Comfortable default complexity cap when signed in via `POESESSID`.
+pub const BUDGET_AUTH: usize = 30;
 const MAX_DEFAULT: usize = 5;
 /// Scores from here on are only used when nothing better is left.
 const WEAK: u32 = 20;
+
+pub fn budget(logged_in: bool) -> usize {
+    if logged_in { BUDGET_AUTH } else { BUDGET }
+}
 
 /// Slightly below the actual value, so close alternatives are found too.
 pub fn relaxed(v: f64, percent: u32) -> f64 {
@@ -69,6 +75,10 @@ pub fn relaxed(v: f64, percent: u32) -> f64 {
 
 impl Search {
     pub fn new(it: &Item, percent: u32) -> Self {
+        Self::for_item(it, percent, false)
+    }
+
+    pub fn for_item(it: &Item, percent: u32, logged_in: bool) -> Self {
         let known = it.base_known.then(|| it.base.clone());
         let mut s = Self {
             name: None,
@@ -76,9 +86,9 @@ impl Search {
             category: it.category,
             rarity: None,
             same_base: true,
-            // `misc_filters.corrupted` alone uses 2 of the 4 unauthenticated
-            // filter slots on pathofexile.com, so leave it opt-in.
-            hide_corrupted: false,
+            // Without login `misc_filters.corrupted` alone uses 2 of 4 slots,
+            // so enable it automatically only when authenticated.
+            hide_corrupted: logged_in && !it.corrupted,
             waystone_tier: it.waystone_tier,
             filters: vec![],
         };
@@ -89,12 +99,12 @@ impl Search {
             }
         } else if it.ilvl.is_some() {
             // A plain tablet costs several times less than a rare one. For rare
-            // gear, omitting `rarity: rare` leaves room for an extra stat within
-            // the site's unauthenticated complexity cap.
+            // gear without login, omitting `rarity: rare` leaves room for an
+            // extra stat within the site's unauthenticated complexity cap.
             s.rarity = match it.rarity {
                 Rarity::Normal => Some("normal"),
                 Rarity::Magic => Some("magic"),
-                Rarity::Rare if it.is_tablet() => Some("rare"),
+                Rarity::Rare if logged_in || it.is_tablet() => Some("rare"),
                 _ => None,
             };
         }
@@ -104,7 +114,7 @@ impl Search {
         s.add_properties(it, percent);
         s.add_totals(it, percent);
         s.add_mods(it, percent);
-        s.choose_defaults(it);
+        s.choose_defaults(it, budget(logged_in));
         s
     }
 
@@ -294,14 +304,14 @@ impl Search {
         cost
     }
 
-    /// Ticks what usually makes the price while staying within `BUDGET`.
-    fn choose_defaults(&mut self, it: &Item) {
+    /// Ticks what usually makes the price while staying within `limit`.
+    fn choose_defaults(&mut self, it: &Item, limit: usize) {
         // Charges left: a used tablet is worth less than a new one.
         if it.is_tablet() {
             for i in 0..self.filters.len() {
                 if self.filters[i].tag == Tag::Mod(Kind::Implicit) {
                     self.filters[i].on = true;
-                    if self.complexity() > BUDGET {
+                    if self.complexity() > limit {
                         self.filters[i].on = false;
                     }
                 }
@@ -311,7 +321,7 @@ impl Search {
             for i in 0..self.filters.len() {
                 if self.filters[i].label == "Уровень камня" {
                     self.filters[i].on = true;
-                    if self.complexity() > BUDGET {
+                    if self.complexity() > limit {
                         self.filters[i].on = false;
                     }
                 }
@@ -341,7 +351,7 @@ impl Search {
                 break;
             }
             self.filters[i].on = true;
-            if self.complexity() <= BUDGET {
+            if self.complexity() <= limit {
                 ticked += 1;
             } else {
                 self.filters[i].on = false;
@@ -612,5 +622,12 @@ mod tests {
         };
         let s = Search::new(&ring, 90);
         assert!(s.complexity() <= BUDGET, "rare cost={}", s.complexity());
+
+        // Signed-in search gets rarity, hide_corrupted, and full default mods.
+        let auth = Search::for_item(&ring, 90, true);
+        assert!(auth.hide_corrupted);
+        assert_eq!(auth.rarity, Some("rare"));
+        assert!(auth.filters.iter().filter(|f| f.on).count() >= 4);
+        assert!(auth.complexity() <= BUDGET_AUTH);
     }
 }
