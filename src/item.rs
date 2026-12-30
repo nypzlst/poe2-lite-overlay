@@ -71,7 +71,7 @@ pub struct Item {
 const SEPARATOR: &str = "--------";
 
 /// Class names as the client prints them -> trade category.
-const CATEGORIES: [(&str, &str, &str); 46] = [
+const CATEGORIES: [(&str, &str, &str); 47] = [
     ("посохи", "staves", "weapon.staff"),
     ("боевые посохи", "quarterstaves", "weapon.warstaff"),
     ("жезлы", "wands", "weapon.wand"),
@@ -111,6 +111,7 @@ const CATEGORIES: [(&str, &str, &str); 46] = [
     ("обереги", "charms", "flask.charm"),
     ("путевые камни", "waystones", "map.waystone"),
     ("плитки", "tablet", "map.tablet"),
+    ("плитки", "tablets", "map.tablet"),
     ("реликвии", "relics", "sanctum.relic"),
     ("малые реликвии", "small relics", "sanctum.relic"),
     ("средние реликвии", "medium relics", "sanctum.relic"),
@@ -181,6 +182,10 @@ pub fn parse(text: &str, db: &Db) -> Option<Item> {
 impl Item {
     pub fn is_waystone(&self) -> bool {
         self.category == Some("map.waystone")
+    }
+
+    pub fn is_tablet(&self) -> bool {
+        self.category == Some("map.tablet")
     }
 }
 

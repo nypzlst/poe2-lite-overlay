@@ -368,6 +368,7 @@ impl App {
         }
         self.cfg.lang = lang;
         maps::translate(&mut self.cfg.dangers, lang);
+        self.cfg.tablets.translate(lang);
         self.check = None;
         self.db = None;
         (self.names, self.names_error) = (None, None);

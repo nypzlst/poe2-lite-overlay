@@ -26,6 +26,7 @@ use crate::query::{Filter, Tag};
 use crate::session::{Income, Stats, local};
 use crate::stash::{Counted, Pile, Price};
 use crate::statdb::{Db, Kind};
+use crate::tablets::{self, Mark, Verdict};
 use crate::tabs;
 use crate::trade::{self, now};
 use crate::update;
@@ -334,7 +335,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, max_height: f32) {
                     Tab::Stash => stash(ui, app),
                     Tab::Guide => guide(ui, app),
                     Tab::Session => session(ui, app),
-                    Tab::Maps => dangers(ui, app),
+                    Tab::Maps => maps_tab(ui, app),
                     Tab::Rates => rates(ui, app),
                     Tab::Settings => settings(ui, app),
                 }
@@ -587,6 +588,8 @@ fn price(ui: &mut Ui, app: &mut App) {
     let stone = c.item.is_waystone();
     if stone {
         waystone(ui, app, &c.item);
+    } else if c.item.is_tablet() {
+        tablet_card(ui, app, &c.item);
     }
     let put_on = verdict(ui, app, &c);
     let mut search = false;
@@ -1859,6 +1862,222 @@ fn searches(ui: &Ui, list: &[Danger], lang: Lang) -> Option<(String, String)> {
     let s = maps::search(list, true, lang).zip(maps::search(list, false, lang));
     ui.data_mut(|d| d.insert_temp::<Kept>(id, (lang, list.to_vec(), s.clone())));
     s
+}
+
+fn mark_color(m: Mark) -> Color32 {
+    match m {
+        Mark::Keep => GOOD,
+        Mark::Sell => GOLD,
+        Mark::Junk => BAD,
+    }
+}
+
+fn mark_fill(m: Mark) -> Color32 {
+    match m {
+        Mark::Keep => Color32::from_rgb(36, 56, 30),
+        Mark::Sell => Color32::from_rgb(76, 60, 30),
+        Mark::Junk => Color32::from_rgb(72, 34, 28),
+    }
+}
+
+/// Three compact toggle buttons for Keep / Sell / Junk. Returns the clicked mark.
+fn mark_buttons(ui: &mut Ui, current: Option<Mark>) -> Option<Mark> {
+    let mut picked = None;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+    for m in Mark::ALL {
+        let on = current == Some(m);
+        let text = if on {
+            strong(m.title(), 12.0).color(mark_color(m))
+        } else {
+            RichText::new(m.title()).size(12.0).color(DIM)
+        };
+        let mut b = egui::Button::new(text);
+        if on {
+            b = b
+                .fill(mark_fill(m))
+                .stroke(Stroke::new(1.0_f32, mark_color(m)));
+        }
+        if ui.add(b).clicked() {
+            picked = Some(m);
+        }
+    }
+    picked
+}
+
+/// Verdict and quick marks shown right on the Price tab for a Precursor Tablet.
+fn tablet_card(ui: &mut Ui, app: &mut App, it: &Item) {
+    let v = tablets::verdict(&app.cfg.tablets, it, app.cfg.lang);
+    let (title, color, note) = match v {
+        Verdict::Mark(m, n) => (m.title(), mark_color(m), n),
+        Verdict::Mixed(n) => ("Смешанные метки", GOLD, n),
+        Verdict::None => (
+            "Метка плитки не задана",
+            DIM,
+            "Отметь вид плитки или её свойства ниже".into(),
+        ),
+    };
+    ui.add_space(4.0);
+    ui.label(strong(title, 18.0).color(color));
+    ui.label(small(note));
+    ui.add_space(4.0);
+
+    let (kid, ktext) = tablets::kind_of(it, app.cfg.lang);
+    let kmark = app.cfg.tablets.kind_mark(&kid);
+    let mut clicked_kind = None;
+    row(ui, 24.0, rtl(), |ui| {
+        ui.horizontal(|ui| {
+            clicked_kind = mark_buttons(ui, kmark);
+        });
+        ui.with_layout(ltr(), |ui| {
+            let color = kmark.map_or(TEXT, mark_color);
+            ui.add(Label::new(strong(&ktext, 13.0).color(color)).truncate());
+        });
+    });
+    if let Some(m) = clicked_kind {
+        app.cfg.tablets.toggle_kind(kid, ktext, m);
+        app.actions.push(Action::Apply);
+    }
+
+    let mods: Vec<_> = it
+        .mods
+        .iter()
+        .filter(|m| tablets::markable_mod(m))
+        .collect();
+    if !mods.is_empty() {
+        ui.add_space(2.0);
+        for m in mods {
+            let (mid, masked) = tablets::mod_key(m);
+            let cur = app.cfg.tablets.mod_mark(&mid, &masked);
+            let display = crate::text::without_ranges(&m.text).replace('\n', " ");
+            let color = cur.map_or(TEXT, mark_color);
+            ui.label(RichText::new(display).size(13.0).color(color));
+            let mut clicked = None;
+            ui.horizontal(|ui| {
+                clicked = mark_buttons(ui, cur);
+            });
+            if let Some(mark) = clicked {
+                app.cfg.tablets.toggle_mod(mid, masked, mark);
+                app.actions.push(Action::Apply);
+            }
+            ui.add_space(2.0);
+        }
+    }
+    ui.add_space(4.0);
+}
+
+fn maps_tab(ui: &mut Ui, app: &mut App) {
+    let sub_id = ui.id().with("maps_sub");
+    let mut show_tablets = ui.data(|d| d.get_temp::<bool>(sub_id)).unwrap_or(false);
+    let tablet_marks = app.cfg.tablets.kinds.len() + app.cfg.tablets.mods.len();
+    let tablet_label = if tablet_marks > 0 {
+        format!("Плитки ({tablet_marks})")
+    } else {
+        "Плитки".into()
+    };
+    ui.horizontal(|ui| {
+        for (is_tablets, name) in [(false, "Путевые камни".to_owned()), (true, tablet_label)]
+        {
+            let on = show_tablets == is_tablets;
+            let text = if on {
+                strong(name, 13.0).color(GOLD)
+            } else {
+                RichText::new(name).size(13.0).color(DIM)
+            };
+            let mut b = egui::Button::new(text);
+            if on {
+                b = b.fill(Color32::from_rgb(76, 60, 30));
+            }
+            if ui.add(b).clicked() {
+                show_tablets = is_tablets;
+                ui.data_mut(|d| d.insert_temp(sub_id, show_tablets));
+            }
+        }
+    });
+    ui.add_space(4.0);
+    if show_tablets {
+        tablets_tab(ui, app);
+    } else {
+        dangers(ui, app);
+    }
+}
+
+fn tablets_tab(ui: &mut Ui, app: &mut App) {
+    let key = app.cfg.price.label();
+    ui.label("Отметь, какие плитки оставлять себе, какие сливать на продажу, а какие не нужны.");
+    ui.label(small(format!(
+        "{key} на плитке сразу покажет метку. Ставить и менять метки можно и там."
+    )));
+    ui.add_space(6.0);
+    scroll()
+        .id_salt("tablets")
+        .max_height(ui.available_height())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section(ui, "Виды плиток", None);
+            let known = tablets::known_kinds(app.cfg.lang);
+            let mut all_kinds = known.clone();
+            for k in &app.cfg.tablets.kinds {
+                if !all_kinds.iter().any(|(id, _)| *id == k.id) {
+                    all_kinds.push((k.id.clone(), k.text.clone()));
+                }
+            }
+            for (id, label) in all_kinds {
+                let cur = app.cfg.tablets.kind_mark(&id);
+                let mut clicked = None;
+                row(ui, 24.0, rtl(), |ui| {
+                    ui.horizontal(|ui| {
+                        clicked = mark_buttons(ui, cur);
+                    });
+                    ui.with_layout(ltr(), |ui| {
+                        let color = cur.map_or(TEXT, mark_color);
+                        ui.add(
+                            Label::new(RichText::new(&label).size(13.0).color(color)).truncate(),
+                        );
+                    });
+                });
+                if let Some(m) = clicked {
+                    app.cfg.tablets.toggle_kind(id, label, m);
+                    app.actions.push(Action::Apply);
+                }
+            }
+
+            ui.add_space(8.0);
+            section(ui, "Свойства плиток", None);
+            if app.cfg.tablets.mods.is_empty() {
+                ui.label(small(format!(
+                    "Нажми {key} на любой плитке в игре, чтобы отметить нужные или лишние свойства."
+                )));
+            } else {
+                let mut mods = app.cfg.tablets.mods.clone();
+                mods.sort_by_key(|m| match m.mark {
+                    Mark::Keep => 0,
+                    Mark::Sell => 1,
+                    Mark::Junk => 2,
+                });
+                for m in mods {
+                    let color = mark_color(m.mark);
+                    ui.label(RichText::new(&m.text).size(13.0).color(color));
+                    let mut clicked = None;
+                    ui.horizontal(|ui| {
+                        clicked = mark_buttons(ui, Some(m.mark));
+                    });
+                    if let Some(mark) = clicked {
+                        app.cfg.tablets.toggle_mod(m.id, m.text, mark);
+                        app.actions.push(Action::Apply);
+                    }
+                    ui.add_space(2.0);
+                }
+            }
+
+            if !app.cfg.tablets.is_empty() {
+                ui.add_space(6.0);
+                if ui.button("Снять все отметки").clicked() {
+                    app.cfg.tablets.clear();
+                    app.actions.push(Action::Apply);
+                }
+            }
+        });
 }
 
 fn dangers(ui: &mut Ui, app: &mut App) {

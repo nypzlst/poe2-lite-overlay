@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::lang::Lang;
 use crate::maps::Danger;
 use crate::ninja::Unit;
+use crate::tablets;
 
 pub const ALT: u8 = 1;
 pub const CTRL: u8 = 2;
@@ -107,6 +108,8 @@ pub struct Config {
     pub no_hints: bool,
     /// Waystone modifiers the player does not want to meet.
     pub dangers: Vec<Danger>,
+    /// Player marks on Precursor Tablets (by kind and by modifier).
+    pub tablets: tablets::Rules,
     pub price: Hotkey,
     pub snapshot: Hotkey,
     pub add: Hotkey,
@@ -135,6 +138,7 @@ impl Default for Config {
             tried: false,
             no_hints: false,
             dangers: vec![],
+            tablets: tablets::Rules::default(),
             price: Hotkey::new(CTRL, b'D'),
             snapshot: Hotkey::new(CTRL | ALT, b'S'),
             add: Hotkey::new(CTRL | ALT, b'A'),

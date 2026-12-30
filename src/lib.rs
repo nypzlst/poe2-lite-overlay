@@ -20,6 +20,7 @@ pub mod session;
 pub mod stash;
 pub mod statdb;
 pub mod store;
+pub mod tablets;
 pub mod tabs;
 pub mod text;
 pub mod trade;
