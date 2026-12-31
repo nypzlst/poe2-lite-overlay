@@ -76,7 +76,7 @@ impl Summary {
     }
 
     pub fn of(it: &Item) -> Self {
-        let dps = it.phys_dps.unwrap_or(0.0) + it.ele_dps.unwrap_or(0.0);
+        let dps = it.total_dps().unwrap_or(0.0);
         let mut s = Self {
             dps,
             armour: it.armour.unwrap_or(0.0),
@@ -327,6 +327,15 @@ impl Wardrobe {
         let _ = store::save(FILE, self);
     }
 
+    /// Compatible worn slots that currently hold a saved item.
+    pub fn worn_places(&self, it: &Item) -> Vec<&'static str> {
+        places(it)
+            .iter()
+            .copied()
+            .filter(|p| self.worn.contains_key(*p))
+            .collect()
+    }
+
     /// True if `it` matches an item currently saved as worn in any compatible slot.
     pub fn is_worn(&self, it: &Item) -> bool {
         let slots = places(it);
@@ -391,10 +400,14 @@ pub fn places(it: &Item) -> &'static [&'static str] {
         Some("armour.boots") => &["Boots1"],
         Some("accessory.amulet") => &["Amulet1"],
         Some("accessory.belt") => &["Belt1"],
-        Some("accessory.ring") => &["Ring1", "Ring2"],
+        Some("accessory.ring") => &["Ring1", "Ring2", "Ring3"],
         Some("flask.life") => &["Flask1"],
         Some("flask.mana") => &["Flask2"],
         Some("flask.charm") => &CHARMS,
+        Some(
+            "weapon.sceptre" | "weapon.wand" | "weapon.spear" | "weapon.flail" | "weapon.claw"
+            | "weapon.dagger" | "weapon.onesword" | "weapon.oneaxe" | "weapon.onemace",
+        ) => &["Weapon1", "Offhand1", "Weapon2", "Offhand2"],
         Some(c) if c.starts_with("weapon.") => &["Weapon1", "Weapon2"],
         Some(c) if c.starts_with("armour.") => &["Offhand1", "Offhand2"],
         _ => &[],
@@ -764,7 +777,7 @@ fn slot_category(s: &Wish, n: &Names) -> Option<&'static str> {
         "Boots1" => Some("armour.boots"),
         "Amulet1" => Some("accessory.amulet"),
         "Belt1" => Some("accessory.belt"),
-        "Ring1" | "Ring2" => Some("accessory.ring"),
+        "Ring1" | "Ring2" | "Ring3" => Some("accessory.ring"),
         "Flask1" | "Flask2" => Some(flask(s, n)),
         slot if slot.starts_with("Charm") => Some("flask.charm"),
         slot if slot.starts_with("Jewel") => Some("jewel"),
@@ -834,7 +847,12 @@ pub fn guide_offers(
                 continue;
             }
             seen_ids.push(id.clone());
-            stat_filters.push(json!({"id": id, "value": {}}));
+            let val = match stat.value {
+                Some(v) if v > 0.0 => json!({"min": crate::query::relaxed(v, 70)}),
+                Some(v) if v < 0.0 => json!({"max": crate::query::relaxed(v, 70)}),
+                _ => json!({}),
+            };
+            stat_filters.push(json!({"id": id, "value": val}));
             if preview.len() < 3 {
                 preview.push(label(&own));
             }
@@ -845,6 +863,7 @@ pub fn guide_offers(
         if let Some(c) = cat {
             put("type_filters", "category", json!({"option": c}));
         }
+        put("type_filters", "rarity", json!({"option": "nonunique"}));
         let mut stats = vec![];
         let count_min = if stat_filters.is_empty() {
             stats.push(json!({"type": "and", "filters": []}));
@@ -1018,5 +1037,44 @@ mod tests {
             legacy.compare(&other, Some("Weapon1")),
             Some(Comparison::NeedsResave { .. })
         ));
+    }
+
+    #[test]
+    fn guide_offers_sets_soft_minimums_nonunique_and_ring3() {
+        let g = Guide {
+            slots: vec![crate::guide::Worn {
+                slot: "Ring3".into(),
+                base: "Ruby Ring".into(),
+                mods: vec!["+100 to maximum Life".into()],
+                ..crate::guide::Worn::default()
+            }],
+            ..Guide::default()
+        };
+        let n = crate::names::tests::sample();
+        let db = Db::new(
+            crate::statdb::Groups {
+                result: vec![crate::statdb::Group {
+                    id: "explicit".into(),
+                    entries: vec![crate::statdb::RawStat {
+                        id: "explicit.life".into(),
+                        text: "# к максимуму здоровья".into(),
+                    }],
+                }],
+            },
+            crate::statdb::Groups { result: vec![] },
+            crate::statdb::Groups { result: vec![] },
+        );
+        let offers = guide_offers(&g, "securable", None, &n, &db);
+        assert_eq!(offers.len(), 1);
+        let q = &offers[0].body["query"];
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"]["category"]["option"],
+            "accessory.ring"
+        );
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            "nonunique"
+        );
+        assert_eq!(q["stats"][0]["filters"][0]["value"]["min"], 70.0);
     }
 }

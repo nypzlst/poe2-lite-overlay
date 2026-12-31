@@ -250,3 +250,58 @@ fn a_plain_tablet_is_not_compared_with_rare_ones() {
     let on: Vec<_> = s.filters.iter().filter(|f| f.on).collect();
     assert_eq!((on.len(), on[0].min), (1, Some(10.0)), "{:?}", s.filters);
 }
+
+#[test]
+fn poe2_10_mechanics_parse_cleanly() {
+    let db = db();
+    let chaos_bow = item::parse(
+        "Класс предмета: Луки\nРедкость: Редкий\nТень\nЛук\n--------\n\
+         Качество (свойства атак): +24% (augmented)\n\
+         Урон от хаоса: 80-120 (augmented)\n\
+         Шанс крит. попадания: 8.50%\n\
+         Атак в секунду: 1.50 (augmented)\n\
+         Гнёзда: S S S\n--------\nУровень предмета: 82\n--------\n\
+         { Префикс \"Теневой\" (Уровень: 1) }\n+10 к ловкости\n\
+         { Суффикс \"Быстрый\" (Уровень: 2) }\n+20% к сопротивлению огню\n\
+         { Зачарование }\n+15% к сопротивлению холоду\n\
+         { Собственное свойство }\n+10 к силе — Неизменяемое значение (implicit)\n--------\n\
+         Освящено\nДважды осквернено\n",
+        &db,
+    )
+    .unwrap();
+    assert_eq!(chaos_bow.quality, Some(24));
+    assert_eq!(chaos_bow.chaos_dps, Some(150.0));
+    assert_eq!(chaos_bow.total_dps(), Some(150.0));
+    assert!(chaos_bow.sanctified && chaos_bow.corrupted && chaos_bow.twice_corrupted);
+    assert!(chaos_bow.is_exceptional());
+    assert_eq!(
+        (
+            chaos_bow.prefixes,
+            chaos_bow.suffixes,
+            chaos_bow.max_affixes()
+        ),
+        (1, 1, Some(3))
+    );
+    assert!(chaos_bow.mods.iter().any(|m| m.kind == Kind::Enchant));
+    assert!(
+        chaos_bow
+            .mods
+            .iter()
+            .any(|m| m.kind == Kind::Implicit && m.text == "+10 к силе")
+    );
+
+    let en_db = dictionaries(Lang::En);
+    let omen = item::parse(
+        "Item Class: Omens\nRarity: Currency\nOmen of Whittling\n--------\nStack Size: 1/10",
+        &en_db,
+    )
+    .unwrap();
+    assert_eq!(omen.category, Some("currency.omen"));
+
+    let belt = item::parse(
+        "Item Class: Belts\nRarity: Normal\nHeavy Belt\n--------\nItem Level: 82",
+        &en_db,
+    )
+    .unwrap();
+    assert!(belt.is_chance_base());
+}

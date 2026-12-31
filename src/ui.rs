@@ -593,7 +593,7 @@ fn price(ui: &mut Ui, app: &mut App) {
     } else if c.item.is_tablet() {
         tablet_card(ui, app, &c.item);
     }
-    let put_on = verdict(ui, app, &c);
+    let put_on = verdict(ui, app, &mut c);
     let mut search = false;
     let mut keep = false;
     if let Some(id) = &c.rate_id {
@@ -648,17 +648,22 @@ fn price(ui: &mut Ui, app: &mut App) {
             ))
             .fill(Color32::from_rgb(92, 72, 36));
             search = ui.add_enabled(!busy, b).clicked();
-            if let Look::Done(f) = &c.look {
-                if ui.button("Открыть в браузере").clicked() {
-                    app.actions.push(Action::Open(trade::page_url(
+            if !app.cfg.league.is_empty() && ui.button("Открыть в браузере").clicked()
+            {
+                let url = match &c.look {
+                    Look::Done(f) => trade::page_url(app.cfg.lang, &app.cfg.league, &f.id),
+                    _ => trade::query_url(
                         app.cfg.lang,
                         &app.cfg.league,
-                        &f.id,
-                    )));
-                }
-                if trade::typical(&f.listings, |x| app.rates.exalted(x)).is_some() {
-                    keep = add_button(ui, c.added);
-                }
+                        &c.search.body(app.cfg.status()),
+                    ),
+                };
+                app.actions.push(Action::Open(url));
+            }
+            if let Look::Done(f) = &c.look
+                && trade::typical(&f.listings, |x| app.rates.exalted(x)).is_some()
+            {
+                keep = add_button(ui, c.added);
             }
         });
         results(ui, app, &c.look);
@@ -698,7 +703,7 @@ fn choices(places: &[&'static str], w: &Wardrobe) -> Vec<(&'static str, String)>
 
 /// Wear, sell or throw away. Returns the place if the player says that the
 /// item is worn there.
-fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
+fn verdict(ui: &mut Ui, app: &App, c: &mut Check) -> Option<&'static str> {
     if !wear::is_gear(&c.item) || c.rate_id.is_some() {
         return None;
     }
@@ -837,8 +842,13 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
     if !why.is_empty() {
         ui.add(Label::new(small(why.join("  ·  "))).truncate());
     }
-    if let Some(cmp) = app.wardrobe.compare(&c.item, a.map(|a| a.place.as_str())) {
-        gear_delta(ui, &cmp);
+    let worn_slots = app.wardrobe.worn_places(&c.item);
+    let preferred = c
+        .compare_place
+        .as_deref()
+        .or_else(|| a.map(|a| a.place.as_str()));
+    if let Some(cmp) = app.wardrobe.compare(&c.item, preferred) {
+        gear_delta(ui, &cmp, &worn_slots, &mut c.compare_place);
     }
     if let Some(a) = a.filter(|a| !a.other_kind && !(a.have.is_empty() && a.miss.is_empty())) {
         ui.collapsing(
@@ -863,7 +873,12 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
     place
 }
 
-fn gear_delta(ui: &mut Ui, cmp: &Comparison) {
+fn gear_delta(
+    ui: &mut Ui,
+    cmp: &Comparison,
+    worn_slots: &[&'static str],
+    picked: &mut Option<String>,
+) {
     match cmp {
         Comparison::NeedsResave { worn_title } => {
             ui.label(small(format!(
@@ -871,7 +886,9 @@ fn gear_delta(ui: &mut Ui, cmp: &Comparison) {
             )));
         }
         Comparison::Ready {
-            worn_title, deltas, ..
+            worn_title,
+            place,
+            deltas,
         } => {
             ui.add_space(2.0);
             Frame::new()
@@ -880,7 +897,21 @@ fn gear_delta(ui: &mut Ui, cmp: &Comparison) {
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(small(format!("Сравнение с «{worn_title}»")));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(small(format!("Сравнение с «{worn_title}»")));
+                        if worn_slots.len() > 1 {
+                            for &slot in worn_slots {
+                                let on = place == slot;
+                                let name = crate::guide::slot_name(slot);
+                                if ui
+                                    .selectable_label(on, RichText::new(name).size(11.5))
+                                    .clicked()
+                                {
+                                    *picked = Some(slot.to_owned());
+                                }
+                            }
+                        }
+                    });
                     if deltas.is_empty() {
                         ui.label(small("Основные числа совпадают"));
                         return;
@@ -1012,7 +1043,9 @@ fn item_card(ui: &mut Ui, app: &App, it: &Item) {
     }
     facts.extend(it.ilvl.map(|l| format!("ур. {l}")));
     for (on, t) in [
-        (it.corrupted, "осквернён"),
+        (it.twice_corrupted, "дважды осквернён"),
+        (it.corrupted && !it.twice_corrupted, "осквернён"),
+        (it.sanctified, "освящён"),
         (it.mirrored, "отражён"),
         (it.unidentified, "не опознан"),
         (it.fractured, "расколот"),
@@ -1024,8 +1057,42 @@ fn item_card(ui: &mut Ui, app: &App, it: &Item) {
     if it.stack > 1 {
         facts.push(format!("{} шт.", it.stack));
     }
-    if !facts.is_empty() {
-        ui.add(Label::new(small(facts.join("  ·  "))).truncate());
+    ui.horizontal_wrapped(|ui| {
+        if !facts.is_empty() {
+            ui.add(Label::new(small(facts.join("  ·  "))).truncate());
+        }
+        if let Some(max) = it.max_affixes() {
+            let open = it.prefixes < max || it.suffixes < max;
+            let color = if open { GOOD } else { DIM };
+            let txt = format!("П: {}/{max} · С: {}/{max}", it.prefixes, it.suffixes);
+            ui.label(RichText::new(txt).size(12.0).color(color))
+                .on_hover_text(if open {
+                    "Есть свободный слот под префикс или суффикс (крафт)"
+                } else {
+                    "Все слоты префиксов и суффиксов заняты"
+                });
+        }
+    });
+    if it.is_exceptional() {
+        let mut details = vec![];
+        if let Some(q) = it.quality.filter(|&q| q > 20) {
+            details.push(format!("качество {q}%"));
+        }
+        let max_s = it.normal_max_sockets();
+        if max_s > 0 && it.sockets > max_s {
+            details.push(format!("{} гнёзд", it.sockets));
+        }
+        let msg = if details.is_empty() {
+            "★ Исключительная база — ценная, не выкидывай!".to_owned()
+        } else {
+            format!(
+                "★ Исключительная база ({}) — не выкидывай!",
+                details.join(", ")
+            )
+        };
+        ui.label(strong(msg, 12.5).color(GOLD));
+    } else if it.is_chance_base() {
+        ui.label(strong("★ База под Сферу удачи — ценится на трейде!", 12.5).color(GOLD));
     }
 }
 
@@ -1153,7 +1220,8 @@ fn filter_row(ui: &mut Ui, f: &mut Filter) {
         ui.with_layout(rtl(), |ui| {
             if let Some(m) = &mut f.min {
                 let speed = (m.abs() / 100.0).max(0.1);
-                let w = number(m).speed(speed).max_decimals(1).prefix("от ");
+                let prefix = if f.inverted { "до " } else { "от " };
+                let w = number(m).speed(speed).max_decimals(1).prefix(prefix);
                 if ui.add_sized(vec2(66.0, 22.0), w).changed() {
                     f.on = true;
                 }
@@ -1161,9 +1229,13 @@ fn filter_row(ui: &mut Ui, f: &mut Filter) {
                 ui.add_space(74.0);
             }
             if let Some(t) = f.tier {
-                let c = if t <= 2 { GOLD } else { DIM };
-                let r = ui.label(RichText::new(format!("ур.{t}")).size(12.0).color(c));
-                r.on_hover_text("Уровень свойства: 1 — лучший");
+                let c = match t {
+                    1 => GOOD,
+                    2 => GOLD,
+                    _ => DIM,
+                };
+                let r = ui.label(strong(format!("T{t}"), 12.0).color(c));
+                r.on_hover_text("Тир свойства: T1 — лучший");
             }
             if let Some(p) = roll_percent(f) {
                 let c = if p >= 80 { GOOD } else { DIM };
@@ -2098,7 +2170,36 @@ fn tablets_tab(ui: &mut Ui, app: &mut App) {
     ui.label(small(format!(
         "{key} на плитке покажет метку без запроса на сайт. Ставить и менять метки можно и там."
     )));
-    ui.add_space(6.0);
+    let copy_id = ui.id().with("tablet_copied");
+    let copied: Option<Mark> = ui.data(|d| d.get_temp(copy_id));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(small("Поиск в стеше:"));
+        for m in Mark::ALL {
+            let query = tablets::stash_search(&app.cfg.tablets, m, app.cfg.lang);
+            let label = if copied == Some(m) && query.is_some() {
+                format!("{} ✓", m.title())
+            } else {
+                m.title().to_owned()
+            };
+            let b = ui.add_enabled(
+                query.is_some(),
+                egui::Button::new(RichText::new(label).size(12.0).color(if query.is_some() {
+                    mark_color(m)
+                } else {
+                    DIM
+                })),
+            );
+            if let Some(q) = &query
+                && b.on_hover_text(format!("Скопировать в буфер: {q}"))
+                    .clicked()
+            {
+                ui.ctx().copy_text(q.clone());
+                ui.data_mut(|d| d.insert_temp(copy_id, m));
+            }
+        }
+    });
+    ui.add_space(4.0);
     scroll()
         .id_salt("tablets")
         .max_height(ui.available_height())
@@ -2149,11 +2250,35 @@ fn tablets_tab(ui: &mut Ui, app: &mut App) {
                     let color = mark_color(m.mark);
                     ui.label(RichText::new(&m.text).size(13.0).color(color));
                     let mut clicked = None;
+                    let mut min_val = m.min.unwrap_or(0.0);
+                    let mut min_changed = false;
                     ui.horizontal(|ui| {
                         clicked = mark_buttons(ui, Some(m.mark));
+                        ui.add_space(6.0);
+                        let w = number(&mut min_val)
+                            .speed(0.5)
+                            .range(0.0..=1000.0)
+                            .max_decimals(1)
+                            .prefix("от ");
+                        if ui
+                            .add_sized(vec2(62.0, 20.0), w)
+                            .on_hover_text("Минимальное значение свойства (0 — любое)")
+                            .changed()
+                        {
+                            min_changed = true;
+                        }
                     });
                     if let Some(mark) = clicked {
-                        app.cfg.tablets.toggle_mod(m.id, m.text, mark);
+                        app.cfg
+                            .tablets
+                            .toggle_mod(m.id.clone(), m.text.clone(), mark);
+                        app.actions.push(Action::Apply);
+                    } else if min_changed {
+                        app.cfg.tablets.set_mod_min(
+                            &m.id,
+                            &m.text,
+                            (min_val > 0.0).then_some(min_val),
+                        );
                         app.actions.push(Action::Apply);
                     }
                     ui.add_space(2.0);
@@ -2505,7 +2630,7 @@ fn guide_trade(ui: &mut Ui, app: &mut App) {
         ui.label(small("Загружаю базу свойств…"));
         return;
     }
-    let Some(offers) = app.guide_offers() else {
+    if app.guide_offers().is_none() {
         match app.names_error.clone() {
             None => {
                 ui.horizontal(|ui| {
@@ -2524,10 +2649,6 @@ fn guide_trade(ui: &mut Ui, app: &mut App) {
                 }
             }
         }
-        return;
-    };
-    if offers.is_empty() {
-        ui.label(small("В этом файле гайда не указаны свойства вещей."));
         return;
     }
     ui.horizontal(|ui| {
@@ -2549,24 +2670,35 @@ fn guide_trade(ui: &mut Ui, app: &mut App) {
         }
     });
     ui.add_space(2.0);
-    for o in &offers {
-        row(ui, 24.0, rtl(), |ui| {
-            let b = egui::Button::new(RichText::new("Найти").size(12.0));
-            if ui
-                .add_enabled(!app.cfg.league.is_empty(), b)
-                .on_hover_text(&o.subtitle)
-                .clicked()
-            {
-                let url = trade::query_url(app.cfg.lang, &app.cfg.league, &o.body);
-                app.actions.push(Action::Open(url));
-            }
-            ui.with_layout(ltr(), |ui| {
-                let slot = crate::guide::slot_name(&o.slot);
-                let line = format!("{slot}: {}", o.title);
-                ui.add(Label::new(RichText::new(line).size(13.0)).truncate())
-                    .on_hover_text(&o.subtitle);
+    let lang = app.cfg.lang;
+    let league = app.cfg.league.clone();
+    let mut open_url = None;
+    if let Some(offers) = app.guide_offers() {
+        if offers.is_empty() {
+            ui.label(small("В этом файле гайда не указаны свойства вещей."));
+            return;
+        }
+        for o in offers {
+            row(ui, 24.0, rtl(), |ui| {
+                let b = egui::Button::new(RichText::new("Найти").size(12.0));
+                if ui
+                    .add_enabled(!league.is_empty(), b)
+                    .on_hover_text(&o.subtitle)
+                    .clicked()
+                {
+                    open_url = Some(trade::query_url(lang, &league, &o.body));
+                }
+                ui.with_layout(ltr(), |ui| {
+                    let slot = crate::guide::slot_name(&o.slot);
+                    let line = format!("{slot}: {}", o.title);
+                    ui.add(Label::new(RichText::new(line).size(13.0)).truncate())
+                        .on_hover_text(&o.subtitle);
+                });
             });
-        });
+        }
+    }
+    if let Some(url) = open_url {
+        app.actions.push(Action::Open(url));
     }
 }
 

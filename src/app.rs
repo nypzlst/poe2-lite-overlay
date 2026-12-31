@@ -157,6 +157,8 @@ pub struct Check {
     pub added: bool,
     /// What the guide thinks of it, as soon as the names are there.
     pub advice: Option<Advice>,
+    /// Selected paired worn slot for numeric stat-delta comparison (e.g. Ring1 vs Ring2).
+    pub compare_place: Option<String>,
     /// Goes to the stash as soon as its price is known.
     add: bool,
     /// Opened via the quick map/tablet check hotkey: keep price search collapsed.
@@ -181,6 +183,8 @@ pub struct App {
     /// Optional max budget for "Find on trade" links on the Guide tab.
     pub guide_max_price: f64,
     pub guide_price_cur: &'static str,
+    /// Cached GuideOffer list keyed by `(status, max_price.to_bits(), currency)`.
+    guide_offers_cache: Option<(&'static str, u64, &'static str, Vec<wear::GuideOffer>)>,
     /// Input fields for adding a manual expense on the Session tab.
     pub expense_amount: f64,
     pub expense_currency: &'static str,
@@ -285,6 +289,7 @@ impl App {
             conv_currency: "divine",
             guide_max_price: 0.0,
             guide_price_cur: "divine",
+            guide_offers_cache: None,
             expense_amount: 0.0,
             expense_currency: "chaos",
             expense_note: String::new(),
@@ -342,6 +347,7 @@ impl App {
                     }
                     self.db = Some(db);
                     self.db_error = None;
+                    self.guide_offers_cache = None;
                     if let Some((text, mode)) = self.waiting_text.take() {
                         self.item_text(&text, mode);
                     }
@@ -419,6 +425,7 @@ impl App {
                         Ok(n) => {
                             self.names = Some(*n);
                             self.changes = None;
+                            self.guide_offers_cache = None;
                             self.advise();
                         }
                         Err(e) => self.names_error = Some(e),
@@ -513,6 +520,7 @@ impl App {
         self.db = None;
         (self.names, self.names_error) = (None, None);
         self.changes = None;
+        self.guide_offers_cache = None;
         self.actions.push(Action::Apply);
         self.retry_dictionaries();
     }
@@ -637,6 +645,7 @@ impl App {
             rate_id: None,
             added: false,
             advice: None,
+            compare_place: None,
             add,
             inspect_only: inspect,
         });
@@ -955,6 +964,7 @@ impl App {
 
     pub fn guide_chosen(&mut self) {
         self.changes = None;
+        self.guide_offers_cache = None;
         self.advise();
     }
 
@@ -1039,19 +1049,25 @@ impl App {
         }
     }
 
-    pub fn guide_offers(&mut self) -> Option<Vec<wear::GuideOffer>> {
+    pub fn guide_offers(&mut self) -> Option<&[wear::GuideOffer]> {
         let own = self.guide.own()?.clone();
         self.want_names(None);
         let (names, db) = (self.names.as_ref()?, self.db.as_ref()?);
-        let budget =
-            (self.guide_max_price > 0.0).then_some((self.guide_max_price, self.guide_price_cur));
-        Some(wear::guide_offers(
-            &own,
-            self.cfg.status(),
-            budget,
-            names,
-            db,
-        ))
+        let status = self.cfg.status();
+        let key = (status, self.guide_max_price.to_bits(), self.guide_price_cur);
+        let hit = self
+            .guide_offers_cache
+            .as_ref()
+            .is_some_and(|(s, p, c, _)| (*s, *p, *c) == key);
+        if !hit {
+            let budget = (self.guide_max_price > 0.0)
+                .then_some((self.guide_max_price, self.guide_price_cur));
+            let built = wear::guide_offers(&own, status, budget, names, db);
+            self.guide_offers_cache = Some((key.0, key.1, key.2, built));
+        }
+        self.guide_offers_cache
+            .as_ref()
+            .map(|(_, _, _, offers)| offers.as_slice())
     }
 
     pub fn add_expense(&mut self) {

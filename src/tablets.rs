@@ -43,15 +43,18 @@ pub struct KindMark {
 }
 
 /// A marked tablet modifier (trade stat id or masked text).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModMark {
     pub id: String,
     pub text: String,
     pub mark: Mark,
+    /// Optional minimum value for this rule to match (e.g. Quantity >= 15%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
 }
 
 /// Saved tablet preferences, stored in `config.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rules {
     pub kinds: Vec<KindMark>,
@@ -209,6 +212,37 @@ impl Rules {
             .map(|m| m.mark)
     }
 
+    pub fn mod_min(&self, id: &str, masked_text: &str) -> Option<f64> {
+        self.mods
+            .iter()
+            .find(|m| m.id == id || m.text == masked_text)
+            .and_then(|m| m.min)
+    }
+
+    /// Evaluates a modifier mark taking its optional `min` threshold into account.
+    pub fn mod_mark_for(&self, id: &str, masked_text: &str, value: Option<f64>) -> Option<Mark> {
+        let entry = self
+            .mods
+            .iter()
+            .find(|m| m.id == id || m.text == masked_text)?;
+        if let Some(req) = entry.min.filter(|v| v.is_finite() && *v > 0.0)
+            && !value.is_some_and(|v| v >= req)
+        {
+            return None;
+        }
+        Some(entry.mark)
+    }
+
+    pub fn set_mod_min(&mut self, id: &str, masked_text: &str, min: Option<f64>) {
+        if let Some(entry) = self
+            .mods
+            .iter_mut()
+            .find(|m| m.id == id || m.text == masked_text)
+        {
+            entry.min = min.filter(|v| v.is_finite() && *v > 0.0);
+        }
+    }
+
     /// Sets `mark` on a tablet modifier, or removes it when clicking the same mark again.
     pub fn toggle_mod(&mut self, id: String, text: String, mark: Mark) {
         if let Some(pos) = self.mods.iter().position(|m| m.id == id || m.text == text) {
@@ -219,7 +253,12 @@ impl Rules {
                 self.mods[pos].text = text;
             }
         } else {
-            self.mods.push(ModMark { id, text, mark });
+            self.mods.push(ModMark {
+                id,
+                text,
+                mark,
+                min: None,
+            });
         }
     }
 
@@ -283,7 +322,12 @@ pub fn verdict(rules: &Rules, it: &Item, lang: Lang) -> Verdict {
     let (mut keep, mut sell, mut junk) = (0usize, 0usize, 0usize);
     for m in it.mods.iter().filter(|m| markable_mod(m)) {
         let (id, masked) = mod_key(m);
-        match rules.mod_mark(&id, &masked) {
+        let val = m
+            .stat
+            .as_ref()
+            .and_then(|s| s.value)
+            .or_else(|| text::parse_line(&m.text).rolls.first().map(|r| r.value));
+        match rules.mod_mark_for(&id, &masked, val) {
             Some(Mark::Keep) => keep += 1,
             Some(Mark::Sell) => sell += 1,
             Some(Mark::Junk) => junk += 1,
@@ -332,6 +376,78 @@ pub fn verdict(rules: &Rules, it: &Item, lang: Lang) -> Verdict {
         Some(m) => Verdict::Mark(m, note),
         None => Verdict::Mixed(note),
     }
+}
+
+/// Compact search token for a known tablet kind in the game's stash search bar.
+fn kind_token(id: &str, text: &str, lang: Lang) -> String {
+    let known = match (id, lang) {
+        ("abyss", Lang::Ru) => Some("бездн"),
+        ("abyss", Lang::En) => Some("abyss"),
+        ("breach", Lang::Ru) => Some("разлом"),
+        ("breach", Lang::En) => Some("breach"),
+        ("delirium", Lang::Ru) => Some("делириум"),
+        ("delirium", Lang::En) => Some("delirium"),
+        ("expedition", Lang::Ru) => Some("экспедиц"),
+        ("expedition", Lang::En) => Some("expedition"),
+        ("irradiated", Lang::Ru) => Some("зараж"),
+        ("irradiated", Lang::En) => Some("irradiated"),
+        ("overseer", Lang::Ru) => Some("смотрител"),
+        ("overseer", Lang::En) => Some("overseer"),
+        ("ritual", Lang::Ru) => Some("ритуал"),
+        ("ritual", Lang::En) => Some("ritual"),
+        ("temple", Lang::Ru) => Some("храм"),
+        ("temple", Lang::En) => Some("temple"),
+        _ => None,
+    };
+    if let Some(t) = known {
+        return t.to_owned();
+    }
+    text.replace('"', "").trim().to_lowercase()
+}
+
+/// Extracts a short distinctive phrase from a masked modifier for stash search.
+fn mod_token(masked: &str) -> Option<String> {
+    let clean = masked.replace(['"', '\n'], " ");
+    let best = clean
+        .split('#')
+        .map(|part| {
+            part.trim_matches(|c: char| !c.is_alphabetic())
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| s.chars().count() >= 5)
+        .max_by_key(|s| s.chars().count())?;
+    Some(best.to_lowercase())
+}
+
+/// Builds a PoE 2 stash search string matching all tablet kinds and modifiers
+/// assigned `mark` (e.g. `Mark::Junk` for 3→1 reforging or `Mark::Sell`).
+pub fn stash_search(rules: &Rules, mark: Mark, lang: Lang) -> Option<String> {
+    let mut terms: Vec<String> = vec![];
+    for k in rules.kinds.iter().filter(|k| k.mark == mark) {
+        let t = kind_token(&k.id, &k.text, lang);
+        if !t.is_empty() && !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    for m in rules.mods.iter().filter(|m| m.mark == mark) {
+        if let Some(t) = mod_token(&m.text)
+            && !terms.contains(&t)
+        {
+            terms.push(t);
+        }
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    let joined = terms.join("|");
+    Some(if joined.contains(' ') {
+        format!("\"{joined}\"")
+    } else {
+        joined
+    })
 }
 
 #[cfg(test)]
@@ -412,6 +528,33 @@ mod tests {
         );
         assert!(r.translate_mods(&db));
         assert_eq!(r.mods[0].text, "#% increased Quantity of Items");
+
+        // Optional minimum value threshold on a marked modifier.
+        r.set_mod_min(
+            "explicit.stat_1",
+            "#% increased Quantity of Items",
+            Some(15.0),
+        );
+        let low = tablet(
+            "Плитка Разлома",
+            &[("explicit.stat_1", "10% increased Quantity of Items")],
+        );
+        let high = tablet(
+            "Плитка Разлома",
+            &[("explicit.stat_1", "18% increased Quantity of Items")],
+        );
+        assert_eq!(verdict(&r, &low, Lang::Ru), Verdict::None);
+        assert!(matches!(
+            verdict(&r, &high, Lang::Ru),
+            Verdict::Mark(Mark::Keep, _)
+        ));
+
+        // Stash search string groups marked kinds & mods by mark.
+        let junk_q = stash_search(&r, Mark::Junk, Lang::Ru).unwrap();
+        assert_eq!(junk_q, "делириум");
+        let keep_q = stash_search(&r, Mark::Keep, Lang::En).unwrap();
+        assert!(keep_q.contains("increased quantity"), "{keep_q}");
+        assert!(stash_search(&r, Mark::Sell, Lang::Ru).is_none());
         r.toggle_kind(id_ru.clone(), text_ru, Mark::Junk);
         assert_eq!(r.kind_mark(&id_ru), None);
     }

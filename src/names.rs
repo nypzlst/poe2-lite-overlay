@@ -221,7 +221,8 @@ impl Names {
     /// `+31% to Fire Resistance` -> `+31% к сопротивлению огню`. Text the site
     /// does not know stays as the author wrote it.
     pub fn modifier(&self, line: &str) -> String {
-        let l = text::parse_line(line);
+        let cleaned = clean_markup(line);
+        let l = text::parse_line(&cleaned);
         let (mut ru, flipped) = match self.mods.get(&l.key) {
             Some(t) => (t.clone(), false),
             None => {
@@ -231,31 +232,43 @@ impl Names {
                 });
                 match other {
                     Some(t) => (t.clone(), true),
-                    None => return line.to_owned(),
+                    None => return cleaned,
                 }
             }
         };
         if flipped {
             match FLIPPED.iter().find(|(from, _)| ru.contains(from)) {
                 Some((from, to)) => ru = ru.replacen(from, to, 1),
-                None => return line.to_owned(),
+                None => return cleaned,
             }
         }
-        // A number of the Russian text for every number of the English one.
-        if ru.matches('#').count() != l.rolls.len() {
-            return line.to_owned();
+        let hashes = ru.matches('#').count();
+        let mut values: Vec<f64> = l.rolls.iter().map(|r| r.value).collect();
+        if hashes < values.len() {
+            // Templates like `#% ... за каждые 10 интеллекта` keep constants
+            // as literal numbers instead of `#`: strip matching constants.
+            let ru_literals = text::parse_line(&ru).rolls;
+            for lit in ru_literals {
+                if let Some(pos) = values.iter().position(|v| (*v - lit.value).abs() < 1e-6) {
+                    values.remove(pos);
+                }
+            }
         }
-        let mut rolls = l.rolls.iter();
+        if hashes != values.len() {
+            return cleaned;
+        }
+        let mut iter = values.into_iter().peekable();
         let mut out = String::with_capacity(ru.len() + 8);
+        let mut first = true;
         for c in ru.chars() {
-            match (c, rolls.as_slice().first()) {
-                ('#', Some(r)) => {
-                    let first = rolls.len() == l.rolls.len();
-                    if first && line.trim_start().starts_with('+') && !out.ends_with('+') {
+            match (c, iter.peek()) {
+                ('#', Some(&val)) => {
+                    if first && cleaned.trim_start().starts_with('+') && !out.ends_with('+') {
                         out.push('+');
                     }
-                    out += &r.value.to_string();
-                    rolls.next();
+                    first = false;
+                    out += &val.to_string();
+                    iter.next();
                 }
                 _ => out.push(c),
             }
@@ -277,10 +290,33 @@ fn shown(name: Option<String>) -> Option<String> {
     name.filter(|n| !n.trim().is_empty() && !n.contains("[DNT"))
 }
 
-/// `секунд(-ы)` -> `секунд`.
-fn without_endings(s: &str) -> String {
+/// `[Physical|Физический]` -> `Физический`, `[Armour]` -> `Armour`.
+fn clean_markup(s: &str) -> String {
+    if !s.contains('[') {
+        return s.to_owned();
+    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        out += &rest[..open];
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            out.push('[');
+            rest = after;
+            break;
+        };
+        let inner = &after[..close];
+        out += inner.rsplit_once('|').map_or(inner, |(_, shown)| shown);
+        rest = &after[close + 1..];
+    }
+    out + rest
+}
+
+/// `секунд(-ы)` -> `секунд`, plus stripping PoE 2 `[Term|Display]` glossary tags.
+fn without_endings(s: &str) -> String {
+    let s = clean_markup(s);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
     while let Some(at) = rest.find("(-") {
         out += &rest[..at];
         rest = match rest[at..].find(')') {
@@ -366,6 +402,7 @@ pub mod tests {
                 ("d", "#% increased Charges per use"),
                 ("e", "Gains # Charges per Second"),
                 ("f", "# to Spirit"),
+                ("g", "#% increased Damage per 10 Intelligence"),
             ]),
             stats(&[
                 ("p", "сумма"),
@@ -375,6 +412,7 @@ pub mod tests {
                 ("d", "#% увеличение количества используемых зарядов"),
                 ("e", "Получает зарядов в секунду(-ы): #"),
                 ("f", "# к духу"),
+                ("g", "#% увеличение [Damage|урона] за каждые 10 интеллекта"),
             ]),
         );
         n
@@ -398,6 +436,12 @@ pub mod tests {
                 "Gains 0.15 Charges per Second",
                 "Получает зарядов в секунду: 0.15",
             ),
+            (
+                "1% increased Damage per 10 Intelligence",
+                "1% увеличение урона за каждые 10 интеллекта",
+            ),
+            // Glossary tags on unknown lines are still cleaned up.
+            ("Deals [Physical|Физический] hit", "Deals Физический hit"),
             // Unknown text and stray numbers are left alone.
             ("Buy this one first", "Buy this one first"),
             ("+1 Socket", "+1 Socket"),

@@ -17,6 +17,7 @@ pub enum Kind {
     Enchant,
     Rune,
     Sanctum,
+    Skill,
 }
 
 impl Kind {
@@ -30,6 +31,7 @@ impl Kind {
             "enchant" => Self::Enchant,
             "rune" => Self::Rune,
             "sanctum" => Self::Sanctum,
+            "skill" => Self::Skill,
             _ => return None,
         })
     }
@@ -226,16 +228,19 @@ impl Db {
     pub fn find(&self, kind: Kind, category: Option<&str>, text: &str) -> Option<StatMatch> {
         let line = text::parse_line(text);
         // The wider "explicit" pool is what buyers compare against; special
-        // kinds are only used when the stat has no explicit twin.
+        // kinds are only used when the stat has no explicit twin. Relics are
+        // the exception: their explicit lines belong to `sanctum.*` first.
         let kinds: &[Kind] = match kind {
+            Kind::Explicit if category == Some("sanctum.relic") => &[Kind::Sanctum, Kind::Explicit],
             Kind::Fractured => &[Kind::Explicit, Kind::Fractured],
             Kind::Desecrated => &[Kind::Explicit, Kind::Desecrated],
             Kind::Crafted => &[Kind::Explicit, Kind::Crafted],
-            Kind::Explicit => &[Kind::Explicit, Kind::Desecrated, Kind::Sanctum],
-            Kind::Implicit => &[Kind::Implicit],
+            Kind::Explicit => &[Kind::Explicit, Kind::Desecrated, Kind::Sanctum, Kind::Skill],
+            Kind::Implicit => &[Kind::Implicit, Kind::Skill],
             Kind::Enchant => &[Kind::Enchant],
             Kind::Rune => &[Kind::Rune],
             Kind::Sanctum => &[Kind::Sanctum],
+            Kind::Skill => &[Kind::Skill],
         };
         for &k in kinds {
             if let Some(m) = self.find_exact(k, category, &line, 1.0) {
@@ -380,19 +385,25 @@ fn note_rank(s: &Stat, cat: Option<&str>) -> u8 {
                     "брони",
                     "уклонени",
                     "энергетическ",
+                    "барьер",
                     "блока",
                     "armour",
                     "evasion",
                     "energy shield",
+                    "ward",
                     "block",
                 ]))
                 || (weapon
                     && is(&[
                         "меткост",
                         "скорости атаки",
+                        "крит",
+                        "перезарядк",
                         "добивание",
                         "accuracy",
                         "attack speed",
+                        "critical",
+                        "reload",
                         "culling",
                     ]))
         }
@@ -424,5 +435,73 @@ mod tests {
         assert_eq!(note_rank(&mk(Some("Flask")), Some("flask.charm")), 2);
         assert_eq!(note_rank(&mk(Some("Charm")), Some("flask.charm")), 0);
         assert_eq!(note_rank(&mk(None), Some("flask.charm")), 1);
+    }
+
+    #[test]
+    fn sanctum_relics_prefer_sanctum_stats_over_explicit() {
+        let db = Db::new(
+            Groups {
+                result: vec![
+                    Group {
+                        id: "explicit".into(),
+                        entries: vec![RawStat {
+                            id: "explicit.armour".into(),
+                            text: "#% increased Armour".into(),
+                        }],
+                    },
+                    Group {
+                        id: "sanctum".into(),
+                        entries: vec![RawStat {
+                            id: "sanctum.armour".into(),
+                            text: "#% increased Armour".into(),
+                        }],
+                    },
+                ],
+            },
+            Groups { result: vec![] },
+            Groups { result: vec![] },
+        );
+        let relic = db
+            .find(
+                Kind::Explicit,
+                Some("sanctum.relic"),
+                "20% increased Armour",
+            )
+            .unwrap();
+        assert_eq!(relic.ids, ["sanctum.armour"]);
+        let chest = db
+            .find(Kind::Explicit, Some("armour.chest"), "20% increased Armour")
+            .unwrap();
+        assert_eq!(chest.ids, ["explicit.armour"]);
+    }
+
+    #[test]
+    fn local_crit_ward_and_reload_rank_preferred_on_matching_items() {
+        let mk = |key: &str| Stat {
+            id: "x".into(),
+            kind: Kind::Explicit,
+            key: key.into(),
+            slots: vec![None],
+            note: Some("Local"),
+        };
+        assert_eq!(
+            note_rank(&mk("#% increased critical hit chance"), Some("weapon.bow")),
+            0
+        );
+        assert_eq!(
+            note_rank(&mk("#% increased reload speed"), Some("weapon.crossbow")),
+            0
+        );
+        assert_eq!(
+            note_rank(&mk("#% increased runic ward"), Some("armour.helmet")),
+            0
+        );
+        assert_eq!(
+            note_rank(
+                &mk("#% increased critical hit chance"),
+                Some("accessory.ring")
+            ),
+            2
+        );
     }
 }

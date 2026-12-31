@@ -32,6 +32,9 @@ pub struct Filter {
     pub value: Option<f64>,
     pub range: Option<(f64, f64)>,
     pub min: Option<f64>,
+    /// True for inverted (`reduced` -> negative `increased`) stats where the
+    /// filter bound must be sent as `max` instead of `min`.
+    pub inverted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -61,9 +64,19 @@ pub fn budget(logged_in: bool) -> usize {
 }
 
 /// Slightly below the actual value, so close alternatives are found too.
+/// For negative (inverted) values, relaxes towards zero so stronger reductions
+/// (`<= max`) remain included.
 pub fn relaxed(v: f64, percent: u32) -> f64 {
     if v.abs() <= 10.0 && v.fract() == 0.0 {
         return v;
+    }
+    if v < 0.0 {
+        let m = v * (f64::from(percent) / 100.0);
+        return if v.fract() == 0.0 || m.abs() >= 20.0 {
+            m.ceil()
+        } else {
+            (m * 10.0).ceil() / 10.0
+        };
     }
     let m = v - v.abs() * (1.0 - f64::from(percent) / 100.0);
     if v.fract() == 0.0 || m.abs() >= 20.0 {
@@ -93,9 +106,11 @@ impl Search {
             filters: vec![],
         };
         if it.rarity == Rarity::Unique {
-            s.rarity = Some("unique");
-            if !it.unidentified {
+            if !it.unidentified && it.name.is_some() {
                 s.name.clone_from(&it.name);
+            } else {
+                // Unidentified uniques have no name, so keep rarity filter.
+                s.rarity = Some("unique");
             }
         } else if it.ilvl.is_some() {
             // A plain tablet costs several times less than a rare one. For rare
@@ -139,19 +154,22 @@ impl Search {
             value: Some(v),
             range: None,
             min: Some(relaxed(v, percent)),
+            inverted: false,
         });
     }
 
     fn add_properties(&mut self, it: &Item, p: u32) {
         const EQ: &str = "equipment_filters";
-        let total = match (it.phys_dps, it.ele_dps) {
-            (Some(a), Some(b)) => Some(a + b),
-            _ => None,
-        };
+        let kinds = usize::from(it.phys_dps.is_some())
+            + usize::from(it.ele_dps.is_some())
+            + usize::from(it.chaos_dps.is_some());
+        let total = (kinds >= 2 || it.chaos_dps.is_some())
+            .then(|| it.total_dps())
+            .flatten();
         self.property(EQ, "dps", "Урон в секунду", total, p);
         self.property(EQ, "pdps", "Физический урон в секунду", it.phys_dps, p);
         self.property(EQ, "edps", "Стихийный урон в секунду", it.ele_dps, p);
-        let has_dps = it.phys_dps.is_some() || it.ele_dps.is_some();
+        let has_dps = it.total_dps().is_some();
         self.property(
             EQ,
             "crit",
@@ -172,14 +190,14 @@ impl Search {
         self.property(EQ, "ward", "Рунический барьер", it.ward, p);
         self.property(EQ, "block", "Шанс блока", it.block, p);
         self.property(EQ, "spirit", "Дух", it.spirit, p);
-        self.property(
-            EQ,
-            "rune_sockets",
-            "Гнёзда",
-            Some(f64::from(it.sockets)),
-            100,
-        );
         if it.rarity == Rarity::Gem {
+            self.property(
+                "misc_filters",
+                "gem_sockets",
+                "Гнёзда камня",
+                Some(f64::from(it.sockets)),
+                100,
+            );
             self.property(
                 "misc_filters",
                 "gem_level",
@@ -195,6 +213,20 @@ impl Search {
                 100,
             );
         } else {
+            self.property(
+                EQ,
+                "rune_sockets",
+                "Гнёзда",
+                Some(f64::from(it.sockets)),
+                100,
+            );
+            self.property(
+                "type_filters",
+                "quality",
+                "Качество",
+                it.quality.map(f64::from),
+                100,
+            );
             self.property(
                 "type_filters",
                 "ilvl",
@@ -244,6 +276,7 @@ impl Search {
                 value: Some(total),
                 range: None,
                 min: Some(relaxed(total, p)),
+                inverted: false,
             });
         }
     }
@@ -261,6 +294,7 @@ impl Search {
                 value: stat.value,
                 range: stat.range,
                 min: stat.value.map(|v| relaxed(v, p)),
+                inverted: stat.value.is_some_and(|v| v < 0.0),
             });
         }
     }
@@ -298,10 +332,21 @@ impl Search {
         for f in self.filters.iter().filter(|f| f.on) {
             match &f.target {
                 Target::Property(group, _) => cost += prop_cost(group),
-                Target::Stat(ids) => cost += ids.len().max(1),
+                Target::Stat(ids) if ids.len() > 1 => cost += ids.len() + 1,
+                Target::Stat(_) => cost += 1,
             }
         }
         cost
+    }
+
+    fn try_tick(&mut self, idx: usize, limit: usize) -> bool {
+        self.filters[idx].on = true;
+        if self.complexity() <= limit {
+            true
+        } else {
+            self.filters[idx].on = false;
+            false
+        }
     }
 
     /// Ticks what usually makes the price while staying within `limit`.
@@ -310,21 +355,48 @@ impl Search {
         if it.is_tablet() {
             for i in 0..self.filters.len() {
                 if self.filters[i].tag == Tag::Mod(Kind::Implicit) {
-                    self.filters[i].on = true;
-                    if self.complexity() > limit {
-                        self.filters[i].on = false;
-                    }
+                    self.try_tick(i, limit);
                 }
             }
         }
         if it.rarity == Rarity::Gem {
-            for i in 0..self.filters.len() {
-                if self.filters[i].label == "Уровень камня" {
-                    self.filters[i].on = true;
-                    if self.complexity() > limit {
-                        self.filters[i].on = false;
-                    }
+            for want in ["Уровень камня", "Гнёзда камня", "Качество"]
+            {
+                let tick = match want {
+                    "Уровень камня" => true,
+                    "Гнёзда камня" => it.sockets >= 5,
+                    "Качество" => it.quality.is_some_and(|q| q >= 20),
+                    _ => false,
+                };
+                if tick && let Some(i) = self.filters.iter().position(|f| f.label == want) {
+                    self.try_tick(i, limit);
                 }
+            }
+            return;
+        }
+        if matches!(it.rarity, Rarity::Normal | Rarity::Magic)
+            && !it.is_waystone()
+            && !it.is_tablet()
+        {
+            if it.quality.is_some_and(|q| q > 20)
+                && let Some(i) = self.filters.iter().position(|f| f.label == "Качество")
+            {
+                self.try_tick(i, limit);
+            }
+            let max_s = it.normal_max_sockets();
+            if max_s > 0
+                && it.sockets > max_s
+                && let Some(i) = self.filters.iter().position(|f| f.label == "Гнёзда")
+            {
+                self.try_tick(i, limit);
+            }
+            if it.ilvl.is_some_and(|l| l >= 81)
+                && let Some(i) = self
+                    .filters
+                    .iter()
+                    .position(|f| f.label == "Уровень предмета")
+            {
+                self.try_tick(i, limit);
             }
             return;
         }
@@ -333,13 +405,17 @@ impl Search {
         }
         let cat = it.category.unwrap_or("");
         let armour = cat.starts_with("armour.");
-        let martial = it.phys_dps.is_some() || it.ele_dps.is_some();
+        let martial = it.total_dps().is_some();
+        let extra_sockets =
+            !it.corrupted && it.normal_max_sockets() > 0 && it.sockets > it.normal_max_sockets();
         let has_total = self.filters.iter().any(|f| f.tag == Tag::Total);
         let mut ranked: Vec<(u32, usize)> = self
             .filters
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| score(f, armour, martial, has_total).map(|s| (s, i)))
+            .filter_map(|(i, f)| {
+                score(f, armour, martial, has_total, extra_sockets).map(|s| (s, i))
+            })
             .collect();
         ranked.sort_unstable();
         // Weak mods only help to fill up a search that would be too broad.
@@ -350,11 +426,8 @@ impl Search {
             if ticked >= cap {
                 break;
             }
-            self.filters[i].on = true;
-            if self.complexity() <= limit {
+            if self.try_tick(i, limit) {
                 ticked += 1;
-            } else {
-                self.filters[i].on = false;
             }
         }
     }
@@ -382,7 +455,11 @@ impl Search {
         let mut and = vec![];
         let mut stats = vec![];
         for f in self.filters.iter().filter(|f| f.on) {
-            let value = f.min.map_or_else(|| json!({}), |m| json!({"min": m}));
+            let value = match (f.min, f.inverted) {
+                (Some(m), true) => json!({"max": m}),
+                (Some(m), false) => json!({"min": m}),
+                (None, _) => json!({}),
+            };
             match &f.target {
                 Target::Property(group, id) => put(group, id, value),
                 Target::Stat(ids) if ids.len() == 1 => {
@@ -410,12 +487,20 @@ impl Search {
 }
 
 /// Lower is more important; `None` never gets ticked automatically.
-fn score(f: &Filter, armour: bool, martial: bool, has_total: bool) -> Option<u32> {
+fn score(
+    f: &Filter,
+    armour: bool,
+    martial: bool,
+    has_total: bool,
+    extra_sockets: bool,
+) -> Option<u32> {
     match (&f.target, f.tag) {
         (Target::Property(_, id), _) => match *id {
             "dps" if martial => Some(0),
             "pdps" | "edps" if martial && f.value >= Some(100.0) => Some(1),
             "ar" | "ev" | "es" | "ward" if armour && f.value >= Some(60.0) => Some(5),
+            "quality" if f.value > Some(20.0) => Some(5),
+            "rune_sockets" if extra_sockets => Some(5),
             _ => None,
         },
         (_, Tag::Total) => Some(2),
@@ -629,5 +714,109 @@ mod tests {
         assert_eq!(auth.rarity, Some("rare"));
         assert!(auth.filters.iter().filter(|f| f.on).count() >= 4);
         assert!(auth.complexity() <= BUDGET_AUTH);
+    }
+
+    #[test]
+    fn inverted_reduced_stats_use_max_and_relax_toward_zero() {
+        let it = Item {
+            rarity: Rarity::Rare,
+            category: Some("accessory.ring"),
+            base: "Gold Ring".into(),
+            base_known: true,
+            mods: vec![Mod {
+                kind: Kind::Explicit,
+                affix: None,
+                tier: Some(1),
+                text: "20% reduced Attribute Requirements".into(),
+                stat: Some(StatMatch {
+                    ids: vec!["explicit.req".into()],
+                    value: Some(-20.0),
+                    range: None,
+                }),
+            }],
+            ..Item::default()
+        };
+        let mut s = Search::new(&it, 90);
+        let f = s.filters.iter_mut().find(|f| f.inverted).unwrap();
+        assert_eq!(f.min, Some(-18.0));
+        f.on = true;
+        let b = s.body("securable");
+        assert_eq!(b["query"]["stats"][0]["filters"][0]["value"]["max"], -18.0);
+        assert!(b["query"]["stats"][0]["filters"][0]["value"]["min"].is_null());
+    }
+
+    #[test]
+    fn gems_use_gem_sockets_and_exceptional_bases_auto_tick_quality_and_sockets() {
+        let gem = Item {
+            rarity: Rarity::Gem,
+            category: Some("gem.activegem"),
+            base: "Spark".into(),
+            base_known: true,
+            level: Some(20),
+            quality: Some(20),
+            sockets: 5,
+            ..Item::default()
+        };
+        let s = Search::for_item(&gem, 90, true);
+        let b = s.body("securable");
+        assert_eq!(
+            b["query"]["filters"]["misc_filters"]["filters"]["gem_sockets"]["min"],
+            5.0
+        );
+        assert_eq!(
+            b["query"]["filters"]["misc_filters"]["filters"]["gem_level"]["min"],
+            20.0
+        );
+        assert_eq!(
+            b["query"]["filters"]["type_filters"]["filters"]["quality"]["min"],
+            20.0
+        );
+
+        let base = Item {
+            rarity: Rarity::Normal,
+            category: Some("armour.chest"),
+            base: "Expert Hexer's Robe".into(),
+            base_known: true,
+            ilvl: Some(82),
+            quality: Some(24),
+            sockets: 3,
+            ..Item::default()
+        };
+        assert!(base.is_exceptional());
+        let s = Search::for_item(&base, 90, true);
+        let on: Vec<&str> = s
+            .filters
+            .iter()
+            .filter(|f| f.on)
+            .map(|f| f.label.as_str())
+            .collect();
+        assert!(on.contains(&"Качество"), "{on:?}");
+        assert!(on.contains(&"Гнёзда"), "{on:?}");
+        assert!(on.contains(&"Уровень предмета"), "{on:?}");
+    }
+
+    #[test]
+    fn pure_chaos_weapon_gets_dps_crit_and_aps() {
+        let it = Item {
+            rarity: Rarity::Rare,
+            category: Some("weapon.bow"),
+            base: "Cultist Bow".into(),
+            chaos_dps: Some(320.0),
+            crit: Some(8.5),
+            aps: Some(1.4),
+            ..Item::default()
+        };
+        let s = Search::new(&it, 90);
+        let props: Vec<&str> = s
+            .filters
+            .iter()
+            .filter_map(|f| match &f.target {
+                Target::Property(_, k) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        assert!(props.contains(&"dps"), "{props:?}");
+        assert!(props.contains(&"crit"), "{props:?}");
+        assert!(props.contains(&"aps"), "{props:?}");
     }
 }

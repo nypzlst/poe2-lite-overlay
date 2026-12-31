@@ -59,19 +59,24 @@ pub struct Item {
     pub spirit: Option<f64>,
     pub phys_dps: Option<f64>,
     pub ele_dps: Option<f64>,
+    pub chaos_dps: Option<f64>,
     pub crit: Option<f64>,
     pub aps: Option<f64>,
     pub corrupted: bool,
+    pub twice_corrupted: bool,
+    pub sanctified: bool,
     pub mirrored: bool,
     pub unidentified: bool,
     pub fractured: bool,
+    pub prefixes: u8,
+    pub suffixes: u8,
     pub mods: Vec<Mod>,
 }
 
 const SEPARATOR: &str = "--------";
 
 /// Class names as the client prints them -> trade category.
-const CATEGORIES: [(&str, &str, &str); 47] = [
+const CATEGORIES: [(&str, &str, &str); 48] = [
     ("посохи", "staves", "weapon.staff"),
     ("боевые посохи", "quarterstaves", "weapon.warstaff"),
     ("жезлы", "wands", "weapon.wand"),
@@ -118,6 +123,7 @@ const CATEGORIES: [(&str, &str, &str); 47] = [
     ("большие реликвии", "large relics", "sanctum.relic"),
     ("камни умений", "skill gems", "gem.activegem"),
     ("камни поддержки", "support gems", "gem.supportgem"),
+    ("предзнаменования", "omens", "currency.omen"),
     ("предзнаменования", "omen", "currency.omen"),
 ];
 
@@ -187,6 +193,77 @@ impl Item {
     pub fn is_tablet(&self) -> bool {
         self.category == Some("map.tablet")
     }
+
+    /// Total weapon DPS across physical, elemental and chaos damage.
+    pub fn total_dps(&self) -> Option<f64> {
+        let sum = self.phys_dps.unwrap_or(0.0)
+            + self.ele_dps.unwrap_or(0.0)
+            + self.chaos_dps.unwrap_or(0.0);
+        (sum > 0.0).then_some(sum)
+    }
+
+    /// Usual non-exceptional rune socket cap for this equipment category.
+    pub fn normal_max_sockets(&self) -> u32 {
+        match self.category {
+            Some(
+                "armour.chest" | "weapon.staff" | "weapon.warstaff" | "weapon.bow"
+                | "weapon.crossbow" | "weapon.twosword" | "weapon.twoaxe" | "weapon.twomace"
+                | "weapon.talisman",
+            ) => 2,
+            Some(c)
+                if c.starts_with("weapon.")
+                    || (c.starts_with("armour.") && c != "armour.quiver") =>
+            {
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    /// True for PoE 2 Exceptional items (quality > 20% or extra rune sockets).
+    pub fn is_exceptional(&self) -> bool {
+        if self.rarity == Rarity::Gem || self.is_waystone() || self.is_tablet() {
+            return false;
+        }
+        let extra_quality = self.quality.is_some_and(|q| q > 20);
+        let max_s = self.normal_max_sockets();
+        let extra_sockets = max_s > 0 && self.sockets > max_s;
+        extra_quality || extra_sockets
+    }
+
+    /// True for Normal (white) bases commonly sought for Orb of Chance.
+    pub fn is_chance_base(&self) -> bool {
+        if self.rarity != Rarity::Normal || self.corrupted {
+            return false;
+        }
+        let k = name_key(&self.base);
+        matches!(
+            k.as_str(),
+            "heavy belt"
+                | "тяжёлый пояс"
+                | "тяжелый пояс"
+                | "stellar amulet"
+                | "звёздный амулет"
+                | "звездный амулет"
+                | "sapphire ring"
+                | "кольцо с сапфиром"
+                | "utility belt"
+                | "пояс с карманами"
+        )
+    }
+
+    /// Maximum prefix/suffix slots for rare/magic gear (`None` if not applicable).
+    pub fn max_affixes(&self) -> Option<u8> {
+        if self.prefixes == 0 && self.suffixes == 0 {
+            return None;
+        }
+        match (self.rarity, self.category) {
+            (Rarity::Magic, _) => Some(1),
+            (Rarity::Rare, Some("jewel")) => Some(2),
+            (Rarity::Rare, _) => Some(3),
+            _ => None,
+        }
+    }
 }
 
 fn value<'a>(line: &'a str, names: [&str; 2]) -> Option<&'a str> {
@@ -196,9 +273,12 @@ fn value<'a>(line: &'a str, names: [&str; 2]) -> Option<&'a str> {
 
 fn read_flag(it: &mut Item, l: &str) {
     match l {
-        "Осквернено" | "Дважды осквернено" | "Corrupted" | "Twice Corrupted" => {
-            it.corrupted = true
+        "Осквернено" | "Corrupted" => it.corrupted = true,
+        "Дважды осквернено" | "Twice Corrupted" => {
+            it.corrupted = true;
+            it.twice_corrupted = true;
         }
+        "Освящено" | "Sanctified" => it.sanctified = true,
         "Отражено" | "Отзеркалено" | "Mirrored" => it.mirrored = true,
         "Расколотый предмет" | "Fractured Item" => it.fractured = true,
         _ if l.starts_with("Неопознано") || l.starts_with("Unidentified") => {
@@ -248,7 +328,7 @@ fn damage(v: &str) -> f64 {
 }
 
 fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
-    let (mut phys, mut ele) = (0.0, 0.0);
+    let (mut phys, mut ele, mut chaos) = (0.0, 0.0, 0.0);
     let mut uncut_level = None;
     for l in sections.iter().skip(1).flatten() {
         if l.starts_with('{') {
@@ -262,6 +342,9 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
         let int = num.map(|n| n as u32);
         match name.trim() {
             "Качество" | "Quality" => it.quality = int,
+            n if n.starts_with("Качество (") || n.starts_with("Quality (") => {
+                it.quality = int
+            }
             "Броня" | "Armour" => it.armour = num,
             "Уклонение" | "Evasion Rating" => it.evasion = num,
             "Энергетический щит" | "Energy Shield" => it.energy_shield = num,
@@ -277,6 +360,7 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
             | "Cold Damage"
             | "Lightning Damage"
             | "Elemental Damage" => ele += damage(v),
+            "Урон от хаоса" | "Chaos Damage" => chaos += damage(v),
             "Шанс крит. попадания" | "Шанс критического удара" | "Critical Hit Chance" => {
                 it.crit = num
             }
@@ -318,6 +402,7 @@ fn read_properties(it: &mut Item, sections: &[Vec<&str>]) {
     if let Some(aps) = it.aps {
         it.phys_dps = (phys > 0.0).then_some(phys * aps);
         it.ele_dps = (ele > 0.0).then_some(ele * aps);
+        it.chaos_dps = (chaos > 0.0).then_some(chaos * aps);
     }
     if it.rarity == Rarity::Gem {
         it.level = it.level.or(uncut_level);
@@ -337,7 +422,8 @@ fn header(l: &str) -> Option<Mod> {
         Kind::Crafted
     } else if has(["Собственное свойство", "Implicit"]) {
         Kind::Implicit
-    } else if has(["Улучшение", "Enhancement"]) {
+    } else if has(["Улучшение", "Enhancement"]) || has(["Зачарование", "Enchantment"])
+    {
         Kind::Enchant
     } else {
         Kind::Explicit
@@ -383,20 +469,32 @@ fn split_tag(l: &str) -> (&str, Option<Kind>) {
 fn read_mods(it: &mut Item, sections: &[Vec<&str>], db: &Db) {
     let detailed = sections.iter().flatten().any(|l| l.starts_with('{'));
     let cat = it.category;
+    fn strip_unscalable(s: &str) -> &str {
+        ["— Неизменяемое значение", "— Unscalable Value"]
+            .iter()
+            .find_map(|t| s.strip_suffix(t))
+            .map_or(s, str::trim_end)
+    }
     for s in sections.iter().skip(1) {
         let mut current: Option<(Mod, Vec<&str>)> = None;
         for l in s {
             if let Some(h) = header(l) {
+                match h.affix {
+                    Some(Affix::Prefix) => it.prefixes = it.prefixes.saturating_add(1),
+                    Some(Affix::Suffix) => it.suffixes = it.suffixes.saturating_add(1),
+                    None => {}
+                }
                 if let Some((m, lines)) = current.replace((h, vec![])) {
                     push_mods(it, db, cat, &m, &lines);
                 }
                 continue;
             }
-            let l = ["— Неизменяемое значение", "— Unscalable Value"]
-                .iter()
-                .find_map(|t| l.strip_suffix(t))
-                .map_or(*l, str::trim_end);
-            let (body, tag) = split_tag(l);
+            // Tags like `(implicit)` and `— Unscalable Value` can appear in either order.
+            let l1 = strip_unscalable(l);
+            let (body1, tag1) = split_tag(l1);
+            let body2 = strip_unscalable(body1);
+            let (body, tag2) = split_tag(body2);
+            let tag = tag1.or(tag2);
             if let Some((m, lines)) = &mut current {
                 if let Some(k) = tag {
                     m.kind = k;
