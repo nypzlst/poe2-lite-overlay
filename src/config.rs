@@ -47,9 +47,17 @@ impl Hotkey {
         s
     }
 
-    /// Plain letters would steal the key from the game and its chat.
+    /// Plain letters would steal the key from the game and its chat, and
+    /// system shortcuts like Ctrl+C/V/X or Alt+F4 must never be hijacked.
     pub fn is_safe(self) -> bool {
-        self.mods & (ALT | CTRL) != 0 || (0x70..=0x87).contains(&self.key)
+        let has_mod = self.mods & (ALT | CTRL) != 0;
+        let is_fn = (0x70..=0x87).contains(&self.key);
+        if !has_mod && !is_fn {
+            return false;
+        }
+        let dangerous = (self.mods == CTRL && matches!(self.key, 0x43 | 0x56 | 0x58))
+            || (self.mods == ALT && self.key == 0x73);
+        !dangerous
     }
 }
 
@@ -184,5 +192,59 @@ impl Config {
         } else {
             "available"
         }
+    }
+
+    /// Clamps persisted numeric settings to valid ranges so a hand-edited or
+    /// corrupted `config.json` cannot produce NaN/zero scales or broken filters.
+    pub fn sanitized(mut self) -> Self {
+        self.scale = if self.scale.is_finite() {
+            self.scale.clamp(0.75, 1.5)
+        } else {
+            1.0
+        };
+        self.min_percent = self.min_percent.min(100);
+        if !self.junk.is_finite() || self.junk < 0.0 {
+            self.junk = 5.0;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_safety_blocks_plain_keys_and_system_shortcuts() {
+        assert!(Hotkey::new(CTRL, b'D').is_safe());
+        assert!(Hotkey::new(0, 0x74 /* F5 */).is_safe());
+        assert!(Hotkey::new(CTRL | ALT, b'C').is_safe());
+        assert!(!Hotkey::new(0, b'D').is_safe());
+        assert!(!Hotkey::new(SHIFT, b'D').is_safe());
+        assert!(!Hotkey::new(CTRL, b'C').is_safe());
+        assert!(!Hotkey::new(CTRL, b'V').is_safe());
+        assert!(!Hotkey::new(CTRL, b'X').is_safe());
+        assert!(!Hotkey::new(ALT, 0x73 /* F4 */).is_safe());
+    }
+
+    #[test]
+    fn config_sanitizes_scale_and_numeric_bounds() {
+        let cfg = Config {
+            scale: f32::NAN,
+            min_percent: 250,
+            junk: -10.0,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.scale, 1.0);
+        assert_eq!(cfg.min_percent, 100);
+        assert_eq!(cfg.junk, 5.0);
+
+        let tiny = Config {
+            scale: 0.1,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(tiny.scale, 0.75);
     }
 }

@@ -934,6 +934,7 @@ mod tests {
             id,
             kind: Kind::Grid,
             label: None,
+            name: None,
             time,
             piles: counts.iter().map(one).collect(),
         }
@@ -1141,6 +1142,7 @@ mod tests {
             id: 1,
             kind: Kind::Currency,
             label: None,
+            name: None,
             time,
             piles: vec![Pile {
                 ids: vec!["exalted".into()],

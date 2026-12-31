@@ -260,7 +260,7 @@ impl App {
         };
         let kept: Option<Config> = store::load("config.json");
         let first_run = kept.is_none();
-        let cfg = kept.unwrap_or_default();
+        let cfg = kept.unwrap_or_default().sanitized();
         let rates = Rates::cached();
         let mut rate_history = RateHistory::cached();
         if rate_history.record(&(today)(), &rates) {
@@ -848,6 +848,7 @@ impl App {
             id: 0,
             kind: got.kind,
             label: got.label,
+            name: None,
             time,
             piles,
         });
@@ -1193,5 +1194,119 @@ fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + 
             }
         }
         wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Rarity;
+    use crate::stash::Shot;
+
+    fn test_app() -> App {
+        let mut app = App::new(|| "2026-12-31".into(), || {});
+        // Keep unit tests offline: block network fetches via busy flags.
+        app.rates_busy = true;
+        app.names_busy = true;
+        app.cfg.league = "LeagueA".into();
+        app.stash.league = "LeagueA".into();
+        app
+    }
+
+    #[test]
+    fn set_league_round_trip_clears_session_and_open_tab() {
+        let mut app = test_app();
+        app.open = Some(1);
+        app.session.add_expense(10.0, "chaos", "map".into());
+        app.stash.tabs.push(Counted {
+            id: 1,
+            kind: Kind::Currency,
+            label: None,
+            name: Some("Currency".into()),
+            time: 100,
+            piles: vec![Pile {
+                ids: vec!["chaos".into()],
+                count: 5,
+                check: false,
+                cells: 1,
+            }],
+        });
+        app.session.counted(
+            1,
+            &Shot {
+                time: 100,
+                counts: vec![("chaos".into(), 5)],
+            },
+            None,
+        );
+
+        app.set_league("LeagueB".into());
+        assert_eq!(app.cfg.league, "LeagueB");
+        assert!(app.session.bases.is_empty());
+        assert!(app.session.expenses.is_empty());
+        assert!(app.open.is_none());
+
+        // Switching back to LeagueA loads parked stash but still resets session.
+        app.session.add_expense(3.0, "divine", "trial".into());
+        app.set_league("LeagueA".into());
+        assert_eq!(app.cfg.league, "LeagueA");
+        assert_eq!(app.stash.tabs.len(), 1);
+        assert_eq!(app.stash.tabs[0].display_name(), Some("Currency"));
+        assert!(app.session.expenses.is_empty());
+        assert!(app.session.bases.is_empty());
+    }
+
+    #[test]
+    fn put_on_deduplicates_legacy_worn_item_across_paired_slots() {
+        let mut app = test_app();
+        let ring = Item {
+            category: Some("accessory.ring"),
+            rarity: Rarity::Rare,
+            name: Some("Doom Band".into()),
+            base: "Ruby Ring".into(),
+            ..Item::default()
+        };
+        let mut legacy = Shown::new(&ring);
+        legacy.summary = None;
+        app.wardrobe.worn.insert("Ring1".into(), legacy);
+        app.check = Some(Check {
+            id: 1,
+            item: ring,
+            search: Search::new(&Item::default(), 90),
+            look: Look::Idle,
+            rate_id: None,
+            added: false,
+            advice: None,
+            compare_place: None,
+            add: false,
+            inspect_only: false,
+        });
+        app.put_on("Ring2");
+        assert!(!app.wardrobe.worn.contains_key("Ring1"));
+        assert!(app.wardrobe.worn.contains_key("Ring2"));
+        assert!(app.wardrobe.worn["Ring2"].summary.is_some());
+    }
+
+    #[test]
+    fn set_language_and_expenses_update_app_state() {
+        let mut app = test_app();
+        app.cfg.lang = Lang::Ru;
+        app.cfg.tablets.toggle_kind(
+            "delirium".into(),
+            "Плитка Делириума".into(),
+            crate::tablets::Mark::Keep,
+        );
+        app.set_language(Lang::En);
+        assert_eq!(app.cfg.lang, Lang::En);
+        assert_eq!(app.cfg.tablets.kinds[0].text, "Delirium Precursor Tablet");
+
+        app.expense_amount = 12.0;
+        app.expense_currency = "chaos";
+        app.expense_note = "  фрагмент  ".into();
+        app.add_expense();
+        assert_eq!(app.expense_amount, 0.0);
+        assert_eq!(app.session.active_expenses().len(), 1);
+        app.remove_expense(0);
+        assert!(app.session.active_expenses().is_empty());
     }
 }

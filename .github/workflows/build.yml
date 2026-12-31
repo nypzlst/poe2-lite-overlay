@@ -5,6 +5,10 @@ on:
     branches: ['**']
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 # Everything that runs project code gets a read-only token.
 permissions:
   contents: read
@@ -26,6 +30,10 @@ jobs:
 
       - name: Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - name: Оформление
         run: cargo fmt --check
@@ -59,9 +67,11 @@ jobs:
 
           New-Item -ItemType Directory out | Out-Null
           Copy-Item $exe out
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content out/poe2-lite-overlay.exe.sha256 "$hash  poe2-lite-overlay.exe" -Encoding utf8NoBOM
           Set-Content out/version.txt $version -NoNewline -Encoding utf8NoBOM
           Set-Content out/notes.md $section.Groups[1].Value.Trim() -Encoding utf8NoBOM
-          "Версия $version, $((Get-Item $exe).Length) байт" >> $env:GITHUB_STEP_SUMMARY
+          "Версия $version, $((Get-Item $exe).Length) байт, sha256: $hash" >> $env:GITHUB_STEP_SUMMARY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -99,6 +109,6 @@ jobs:
             exit 0
           fi
           sha256sum poe2-lite-overlay.exe
-          gh release create "v$version" poe2-lite-overlay.exe \
+          gh release create "v$version" poe2-lite-overlay.exe poe2-lite-overlay.exe.sha256 \
             --target "$GITHUB_SHA" --title "v$version" --notes-file notes.md --latest
           echo "Выпущена версия $version" >> "$GITHUB_STEP_SUMMARY"

@@ -128,6 +128,9 @@ impl Painter {
             let Some(tex) = self.textures.get(&mesh.texture_id) else {
                 continue;
             };
+            if tex.size[0] == 0 || tex.size[1] == 0 || tex.pixels.is_empty() {
+                continue;
+            }
             let clip = Clip {
                 x0: ((clip_rect.min.x * scale).round() as i32).max(0),
                 y0: ((clip_rect.min.y * scale).round() as i32).max(0),
@@ -367,5 +370,66 @@ mod tests {
         let t = &p.textures[&TextureId::default()];
         assert_eq!(t.pixels.iter().filter(|c| **c == Color32::WHITE).count(), 2);
         assert_eq!(t.at(1, 2), Color32::WHITE);
+    }
+
+    #[test]
+    fn quad_fast_path_and_zero_sized_texture_are_safe() {
+        // 1:1 textured quad hits `quad()` fast path and copies exact texels.
+        let mut p = Painter::default();
+        p.textures.insert(
+            TextureId::default(),
+            Texture {
+                size: [2, 2],
+                pixels: vec![
+                    Color32::from_rgba_premultiplied(255, 0, 0, 255),
+                    Color32::from_rgba_premultiplied(0, 255, 0, 255),
+                    Color32::from_rgba_premultiplied(0, 0, 255, 255),
+                    Color32::TRANSPARENT,
+                ],
+            },
+        );
+        let mut m = Mesh::default();
+        m.add_rect_with_uv(
+            Rect::from_min_max(pos2(1.0, 1.0), pos2(3.0, 3.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let mut px = vec![0; 16];
+        let mut c = Canvas {
+            width: 4,
+            height: 4,
+            pixels: &mut px,
+        };
+        let clip_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(4.0, 4.0));
+        p.paint(
+            &mut c,
+            1.0,
+            &[ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Mesh(m.clone()),
+            }],
+        );
+        assert_eq!(c.pixels[4 + 1], 0xffff_0000);
+        assert_eq!(c.pixels[4 + 2], 0xff00_ff00);
+        assert_eq!(c.pixels[8 + 1], 0xff00_00ff);
+        assert_eq!(c.pixels[8 + 2], 0);
+
+        // Zero-sized texture must be skipped cleanly instead of panicking.
+        p.textures.insert(
+            TextureId::default(),
+            Texture {
+                size: [0, 0],
+                pixels: vec![],
+            },
+        );
+        p.paint(
+            &mut c,
+            1.0,
+            &[ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Mesh(m),
+            }],
+        );
+        assert!(px.iter().all(|&v| v == 0));
     }
 }

@@ -136,6 +136,7 @@ fn day_number(date: &str) -> Option<i64> {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rates {
     pub league: String,
     pub updated: u64,
@@ -143,6 +144,8 @@ pub struct Rates {
     pub exalted_per_divine: f64,
     /// Trade id -> price in divine orbs.
     pub divine: HashMap<String, f64>,
+    /// Trade id -> 7-day price change percent from poe.ninja sparkline.
+    pub change_7d: HashMap<String, f64>,
     /// True when some poe.ninja categories failed during `load()`.
     #[serde(skip)]
     pub partial: bool,
@@ -200,10 +203,18 @@ struct Core {
 }
 
 #[derive(Deserialize)]
+struct Sparkline {
+    #[serde(rename = "totalChange")]
+    total_change: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct Line {
     id: String,
     #[serde(rename = "primaryValue")]
     value: Option<f64>,
+    #[serde(default)]
+    sparkline: Option<Sparkline>,
 }
 
 impl Rates {
@@ -234,6 +245,22 @@ impl Rates {
         self.exalted("chaos").filter(|&c| c.is_finite() && c > 0.0)
     }
 
+    /// 7-day price trend (%) reported by poe.ninja sparkline, if available.
+    pub fn change_7d(&self, id: &str) -> Option<f64> {
+        self.change_7d.get(id).copied().filter(|v| v.is_finite())
+    }
+
+    /// Returns `(next_tier_id, net_gain_in_exalted)` when reforging 3 units of
+    /// `id` at the Reforging Bench yields a next-tier essence/rune worth more
+    /// than 3 units of `id` (by at least 0.5 exalted).
+    pub fn reforge_gain(&self, id: &str) -> Option<(String, f64)> {
+        let next = next_reforge_tier(id)?;
+        let cur = self.exalted(id).filter(|v| v.is_finite() && *v > 0.0)?;
+        let up = self.exalted(&next).filter(|v| v.is_finite() && *v > 0.0)?;
+        let gain = up - cur * 3.0;
+        (gain >= 0.5).then_some((next, gain))
+    }
+
     /// Preserves categories from a previous same-league cache when a partial
     /// poe.ninja fetch missed some overview endpoints (e.g. due to 429).
     pub fn merge_missing(&mut self, previous: &Self) {
@@ -243,6 +270,11 @@ impl Rates {
         for (id, &val) in &previous.divine {
             if val.is_finite() && val > 0.0 {
                 self.divine.entry(id.clone()).or_insert(val);
+            }
+        }
+        for (id, &pct) in &previous.change_7d {
+            if pct.is_finite() {
+                self.change_7d.entry(id.clone()).or_insert(pct);
             }
         }
         self.cap_shards();
@@ -338,6 +370,13 @@ impl Rates {
             if let Some(v) = l.value.filter(|v| v.is_finite() && *v > 0.0) {
                 let in_div = v * per_divine;
                 if in_div.is_finite() && in_div > 0.0 {
+                    if let Some(pct) = l
+                        .sparkline
+                        .and_then(|s| s.total_change)
+                        .filter(|v| v.is_finite())
+                    {
+                        self.change_7d.insert(l.id.clone(), pct);
+                    }
                     self.divine.insert(l.id, in_div);
                 }
             }
@@ -354,6 +393,26 @@ impl Rates {
         }
         self.divine.entry("divine".into()).or_insert(1.0);
     }
+}
+
+/// Next tier produced by the PoE 2 Reforging Bench (3 of `id` -> 1 of next).
+fn next_reforge_tier(id: &str) -> Option<String> {
+    if let Some(rest) = id.strip_prefix("lesser-essence-of-") {
+        return Some(format!("essence-of-{rest}"));
+    }
+    if let Some(rest) = id.strip_prefix("essence-of-") {
+        return Some(format!("greater-essence-of-{rest}"));
+    }
+    if let Some(rest) = id.strip_prefix("greater-essence-of-") {
+        return Some(format!("perfect-essence-of-{rest}"));
+    }
+    if let Some(rest) = id.strip_prefix("lesser-").filter(|r| r.ends_with("-rune")) {
+        return Some(rest.to_owned());
+    }
+    if id.ends_with("-rune") && !id.starts_with("greater-") && !id.starts_with("perfect-") {
+        return Some(format!("greater-{id}"));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -477,5 +536,28 @@ mod tests {
         };
         other.merge_missing(&prev);
         assert!(!other.divine.contains_key("essence-a"));
+    }
+
+    #[test]
+    fn sparkline_7d_change_and_3to1_reforge_gain() {
+        let p: Page = serde_json::from_str(
+            r#"{"core":{"rates":{"exalted":100.0},"primary":"divine"},
+                "lines":[
+                    {"id":"exalted","primaryValue":0.01,"sparkline":{"totalChange":0.0}},
+                    {"id":"lesser-essence-of-haste","primaryValue":0.02,"sparkline":{"totalChange":-12.5}},
+                    {"id":"essence-of-haste","primaryValue":0.10,"sparkline":{"totalChange":18.4}},
+                    {"id":"lesser-iron-rune","primaryValue":0.01},
+                    {"id":"iron-rune","primaryValue":0.02}
+                ]}"#,
+        )
+        .unwrap();
+        let mut r = Rates::default();
+        r.add(p);
+        assert_eq!(r.change_7d("essence-of-haste"), Some(18.4));
+        assert_eq!(r.change_7d("lesser-essence-of-haste"), Some(-12.5));
+        let (next, gain) = r.reforge_gain("lesser-essence-of-haste").unwrap();
+        assert_eq!(next, "essence-of-haste");
+        assert!((gain - 4.0).abs() < 0.01);
+        assert!(r.reforge_gain("lesser-iron-rune").is_none());
     }
 }

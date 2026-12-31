@@ -454,6 +454,7 @@ fn made_up_tabs(app: &mut App) {
         id: 0,
         kind,
         label: None,
+        name: None,
         time: poe2_lite_overlay::trade::now() - 240,
         piles: list
             .iter()

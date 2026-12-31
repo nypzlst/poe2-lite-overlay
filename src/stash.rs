@@ -83,11 +83,21 @@ pub struct Counted {
     pub id: u64,
     pub kind: Kind,
     pub label: Option<Label>,
+    /// Optional player-assigned name (useful for dark or unnamed tabs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub time: u64,
     pub piles: Vec<Pile>,
 }
 
 impl Counted {
+    pub fn display_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn total(&self, rates: &Rates) -> f64 {
         self.piles.iter().map(|p| p.exalted(rates)).sum()
     }
@@ -178,6 +188,7 @@ impl Stash {
                 id: 1,
                 kind: Kind::Currency,
                 label: None,
+                name: None,
                 time: s.time,
                 piles: s.counts.into_iter().map(one).collect(),
             });
@@ -221,6 +232,7 @@ impl Stash {
             }
         }
         new.label = new.label.or(old.label.take());
+        new.name = old.name.take();
         *old = new;
         i
     }
@@ -376,6 +388,7 @@ mod tests {
             id: 0,
             kind,
             label,
+            name: None,
             time: 5,
             piles: piles.iter().map(one).collect(),
         }

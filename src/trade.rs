@@ -569,6 +569,30 @@ pub fn typical(listings: &[Listing], rate: impl Fn(&str) -> Option<f64>) -> Opti
     }
 }
 
+/// Median listing age (seconds) of the cheapest unique-seller sample.
+/// Useful to warn the player when listings have been sitting unsold for days.
+pub fn median_age_secs(listings: &[Listing], now_unix: u64) -> Option<u64> {
+    let mut seen: Vec<&str> = vec![];
+    let mut ages = vec![];
+    for l in listings {
+        if seen.contains(&l.seller.as_str()) {
+            continue;
+        }
+        seen.push(&l.seller);
+        if l.listed > 0 && now_unix >= l.listed {
+            ages.push(now_unix - l.listed);
+        }
+        if ages.len() >= 10 {
+            break;
+        }
+    }
+    if ages.len() < 3 {
+        return None;
+    }
+    ages.sort_unstable();
+    Some(ages[ages.len() / 2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +817,26 @@ mod tests {
         assert!(trade.policies["search"].account.blocked.is_some());
         trade.set_session(None);
         assert!(trade.policies["search"].account.blocked.is_none());
+    }
+
+    #[test]
+    fn median_age_detects_stale_listings_per_unique_seller() {
+        let day = 86_400;
+        let now_u = 10_000_000;
+        let mk = |days_ago: u64, seller: &str| Listing {
+            amount: 1.0,
+            currency: "divine".into(),
+            listed: now_u - days_ago * day,
+            seller: seller.into(),
+            title: String::new(),
+        };
+        let list = [
+            mk(1, "a"),
+            mk(1, "a"), // duplicate seller ignored
+            mk(5, "b"),
+            mk(7, "c"),
+        ];
+        assert_eq!(median_age_secs(&list, now_u), Some(5 * day));
+        assert_eq!(median_age_secs(&list[..2], now_u), None);
     }
 }
