@@ -21,7 +21,7 @@ use crate::lang::Lang;
 use crate::maps::{self, Danger};
 use crate::names::Names;
 use crate::nap::Nap;
-use crate::ninja::Rates;
+use crate::ninja::{RateHistory, Rates};
 use crate::pictures::{self, Book};
 use crate::query::Search;
 use crate::session::{Session, local_now};
@@ -172,8 +172,19 @@ pub struct App {
     pub db_error: Option<String>,
     pub leagues: Vec<String>,
     pub rates: Rates,
+    pub rate_history: RateHistory,
     pub rates_busy: bool,
     pub rates_error: Option<String>,
+    /// Quick currency converter state on the Rates tab.
+    pub conv_amount: f64,
+    pub conv_currency: &'static str,
+    /// Optional max budget for "Find on trade" links on the Guide tab.
+    pub guide_max_price: f64,
+    pub guide_price_cur: &'static str,
+    /// Input fields for adding a manual expense on the Session tab.
+    pub expense_amount: f64,
+    pub expense_currency: &'static str,
+    pub expense_note: String,
     pub check: Option<Check>,
     pub note: Option<String>,
     pub stash: Stash,
@@ -241,6 +252,10 @@ impl App {
         let first_run = kept.is_none();
         let cfg = kept.unwrap_or_default();
         let rates = Rates::cached();
+        let mut rate_history = RateHistory::cached();
+        if rate_history.record(&(today)(), &rates) {
+            rate_history.save();
+        }
         let stash: Stash = store::load("stash.json").unwrap_or_default();
         let session: Session = store::load("session.json").unwrap_or_default();
         auth::cleanup_stale_profiles();
@@ -263,8 +278,16 @@ impl App {
             db_error: None,
             leagues: vec![],
             rates,
+            rate_history,
             rates_busy: false,
             rates_error: None,
+            conv_amount: 1.0,
+            conv_currency: "divine",
+            guide_max_price: 0.0,
+            guide_price_cur: "divine",
+            expense_amount: 0.0,
+            expense_currency: "chaos",
+            expense_note: String::new(),
             check: None,
             note: None,
             stash: stash.upgraded(),
@@ -419,6 +442,9 @@ impl App {
                             self.rates = r;
                             self.rates_error = None;
                             let _ = store::save_cached("rates.json", &self.rates);
+                            if self.rate_history.record(&(self.today)(), &self.rates) {
+                                self.rate_history.save();
+                            }
                             self.stash_changed();
                             if let Some((text, mode)) = self.waiting_text.take() {
                                 self.item_text(&text, mode);
@@ -993,6 +1019,39 @@ impl App {
         if self.history.follow(&all, self.session.start(), earned) {
             let _ = store::save("sessions.json", &self.history);
         }
+    }
+
+    pub fn guide_offers(&mut self) -> Option<Vec<wear::GuideOffer>> {
+        let own = self.guide.own()?.clone();
+        self.want_names(None);
+        let (names, db) = (self.names.as_ref()?, self.db.as_ref()?);
+        let budget =
+            (self.guide_max_price > 0.0).then_some((self.guide_max_price, self.guide_price_cur));
+        Some(wear::guide_offers(
+            &own,
+            self.cfg.status(),
+            budget,
+            names,
+            db,
+        ))
+    }
+
+    pub fn add_expense(&mut self) {
+        if self.expense_amount <= 0.0 || !self.expense_amount.is_finite() {
+            return;
+        }
+        let note = std::mem::take(&mut self.expense_note);
+        self.session
+            .add_expense(self.expense_amount, self.expense_currency, note);
+        self.expense_amount = 0.0;
+        self.save_session();
+        self.follow_history();
+    }
+
+    pub fn remove_expense(&mut self, index: usize) {
+        self.session.remove_expense(index);
+        self.save_session();
+        self.follow_history();
     }
 
     pub fn start_over(&mut self) {

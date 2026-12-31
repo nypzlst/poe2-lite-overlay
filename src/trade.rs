@@ -518,6 +518,15 @@ pub fn page_url(lang: Lang, league: &str, id: &str) -> String {
     )
 }
 
+pub fn query_url(lang: Lang, league: &str, body: &Value) -> String {
+    format!(
+        "https://{}/trade2/search/poe2/{}?q={}",
+        lang.host(),
+        encode(league),
+        encode(&body.to_string())
+    )
+}
+
 /// Median of the cheapest listings, one per seller, priced in one unit.
 /// Repeated listings by one seller are a common way to fake a price level.
 pub fn typical(listings: &[Listing], rate: impl Fn(&str) -> Option<f64>) -> Option<(f64, usize)> {

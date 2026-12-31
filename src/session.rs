@@ -414,10 +414,25 @@ impl Stats {
     }
 }
 
+/// A manual investment recorded by the player during the session (e.g. trial
+/// fragments, tablets, scarabs/maps bought outside a counted currency tab).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Expense {
+    pub amount: f64,
+    pub currency: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub time: u64,
+}
+
 /// Difference between two counts of the currency tab.
 #[derive(Debug, PartialEq)]
 pub struct Income {
+    /// Net profit in exalted orbs (stash delta minus manual session expenses).
     pub exalted: f64,
+    /// Manual session expenses in exalted orbs (positive).
+    pub expenses: f64,
     /// Of this session, between the two counts.
     pub seconds: u64,
     /// Times of the oldest and the latest count the tabs are compared with,
@@ -454,6 +469,7 @@ impl Income {
         parts.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
         Self {
             exalted: parts.iter().map(|p| p.2).sum(),
+            expenses: 0.0,
             seconds: b.time.saturating_sub(a.time),
             since: None,
             unseen: false,
@@ -471,6 +487,11 @@ impl Income {
     pub fn per_hour(&self) -> Option<f64> {
         (self.seconds >= 600 && !self.unseen).then_some(self.exalted * 3600.0 / self.seconds as f64)
     }
+
+    /// Average net profit per finished map in this session.
+    pub fn per_map(&self, finished_maps: usize) -> Option<f64> {
+        (finished_maps > 0 && !self.unseen).then_some(self.exalted / finished_maps as f64)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -483,6 +504,8 @@ pub struct Session {
     base: Option<Shot>,
     /// What every tab is compared with, by the tab's id.
     pub bases: Vec<(u64, Shot)>,
+    /// Manual expenses deducted from this session's net income.
+    pub expenses: Vec<Expense>,
     /// When the first of them was chosen, which was in this session.
     began: u64,
     #[serde(skip)]
@@ -572,7 +595,33 @@ impl Session {
 
     pub fn forget(&mut self) {
         self.bases.clear();
+        self.expenses.clear();
         self.began = 0;
+    }
+
+    pub fn add_expense(&mut self, amount: f64, currency: &str, note: String) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        self.expenses.push(Expense {
+            amount,
+            currency: currency.to_owned(),
+            note: note.trim().to_owned(),
+            time: trade::now(),
+        });
+    }
+
+    pub fn remove_expense(&mut self, index: usize) {
+        if index < self.expenses.len() {
+            self.expenses.remove(index);
+        }
+    }
+
+    pub fn expenses_exalted(&self, rates: &Rates) -> f64 {
+        self.expenses
+            .iter()
+            .filter_map(|e| Some(e.amount * rates.exalted(&e.currency)?))
+            .sum()
     }
 
     /// A fresh count of a tab. The first one of a session is compared with the
@@ -643,6 +692,9 @@ impl Session {
         }
         let (a, b) = sum?;
         let mut i = Income::between(&a, &b, rates);
+        let exp = self.expenses_exalted(rates);
+        i.expenses = exp;
+        i.exalted -= exp;
         let (from, start) = (local(a.time), self.start());
         if from < start {
             i.since = Some((a.time, latest));
@@ -1015,5 +1067,39 @@ mod tests {
             counts: vec![("exalted".into(), 5), ("exalted".into(), 10)],
         };
         assert_eq!(Income::between(&a, &b, &rates).exalted, 8.0);
+    }
+
+    #[test]
+    fn expenses_deduct_from_net_income_and_per_map() {
+        let rates = Rates {
+            exalted_per_divine: 400.0,
+            divine: [("chaos".into(), 0.05), ("exalted".into(), 0.0025)].into(),
+            ..Rates::default()
+        };
+        let mut s = Session::default();
+        let now = trade::now();
+        let tab = |time: u64, ex: u32| Counted {
+            id: 1,
+            kind: Kind::Currency,
+            label: None,
+            time,
+            piles: vec![Pile {
+                ids: vec!["exalted".into()],
+                count: ex,
+                check: false,
+                cells: 1,
+            }],
+        };
+        let t1 = tab(now - 1200, 100);
+        let t2 = tab(now, 300);
+        s.counted(1, &t1.shot(), None);
+        s.add_expense(5.0, "chaos", "фрагменты".into()); // 5 * 20 = 100 ex
+        let inc = s.income(&[t2], &rates).unwrap();
+        assert!((inc.expenses - 100.0).abs() < 0.01);
+        assert!((inc.exalted - 100.0).abs() < 0.01);
+        assert!((inc.per_map(4).unwrap() - 25.0).abs() < 0.01);
+        assert!(inc.per_map(0).is_none());
+        s.forget();
+        assert!(s.expenses.is_empty());
     }
 }

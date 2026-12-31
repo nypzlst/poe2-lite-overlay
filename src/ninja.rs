@@ -37,6 +37,77 @@ const SHARDS: [(&str, &str); 4] = [
     ("artificers-shard", "artificers"),
 ];
 
+const MAX_HISTORY_DAYS: usize = 60;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RateDay {
+    /// `YYYY-MM-DD`
+    pub date: String,
+    pub chaos_per_divine: f64,
+    pub exalted_per_divine: f64,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateHistory {
+    pub league: String,
+    pub days: Vec<RateDay>,
+}
+
+impl RateHistory {
+    pub fn cached() -> Self {
+        store::load_cached("rates-history.json").unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = store::save_cached("rates-history.json", self);
+    }
+
+    pub fn record(&mut self, date: &str, rates: &Rates) -> bool {
+        let Some(chaos_per_divine) = rates.chaos_per_divine() else {
+            return false;
+        };
+        if rates.league.is_empty()
+            || !rates.exalted_per_divine.is_finite()
+            || rates.exalted_per_divine <= 0.0
+        {
+            return false;
+        }
+        if self.league != rates.league {
+            self.league.clone_from(&rates.league);
+            self.days.clear();
+        }
+        let day = RateDay {
+            date: date.to_owned(),
+            chaos_per_divine,
+            exalted_per_divine: rates.exalted_per_divine,
+        };
+        match self.days.last_mut() {
+            Some(last) if last.date == date => *last = day,
+            _ => self.days.push(day),
+        }
+        if self.days.len() > MAX_HISTORY_DAYS {
+            let extra = self.days.len() - MAX_HISTORY_DAYS;
+            self.days.drain(..extra);
+        }
+        true
+    }
+
+    /// Percent change over up to the last 7 recorded days, plus day count.
+    pub fn change_pct(&self, pick: fn(&RateDay) -> f64) -> Option<(f64, usize)> {
+        if self.days.len() < 2 {
+            return None;
+        }
+        let span = self.days.len().min(7);
+        let first = pick(&self.days[self.days.len() - span]);
+        let last = pick(self.days.last()?);
+        if first <= 0.0 || !first.is_finite() || !last.is_finite() {
+            return None;
+        }
+        Some(((last - first) / first * 100.0, span - 1))
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Rates {
     pub league: String,
@@ -116,6 +187,20 @@ impl Rates {
             return Some(1.0);
         }
         self.divine.get(id).map(|d| d * self.exalted_per_divine)
+    }
+
+    /// Chaos orbs per 1 divine orb.
+    pub fn chaos_per_divine(&self) -> Option<f64> {
+        self.divine
+            .get("chaos")
+            .copied()
+            .filter(|&c| c.is_finite() && c > 0.0)
+            .map(|c| 1.0 / c)
+    }
+
+    /// Exalted orbs per 1 chaos orb.
+    pub fn exalted_per_chaos(&self) -> Option<f64> {
+        self.exalted("chaos").filter(|&c| c.is_finite() && c > 0.0)
     }
 
     pub fn load(http: &Client, league: &str) -> Result<Self, String> {
@@ -282,5 +367,26 @@ mod tests {
         assert!((r.exalted("exalted").unwrap() - 1.0).abs() < 0.001);
         assert!((r.exalted("chaos").unwrap() - 10.0).abs() < 0.01);
         assert!((r.exalted("divine").unwrap() - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rate_history_tracks_days_and_percent_change() {
+        let mk = |league: &str, c_per_d: f64, ex_per_d: f64| Rates {
+            league: league.into(),
+            exalted_per_divine: ex_per_d,
+            divine: [("chaos".into(), 1.0 / c_per_d)].into(),
+            ..Rates::default()
+        };
+        let mut h = RateHistory::default();
+        assert!(h.record("2026-12-28", &mk("L1", 20.0, 360.0)));
+        assert!(h.change_pct(|d| d.chaos_per_divine).is_none());
+        assert!(h.record("2026-12-30", &mk("L1", 14.0, 380.0)));
+        let (pct, span) = h.change_pct(|d| d.chaos_per_divine).unwrap();
+        assert_eq!(span, 1);
+        assert!((pct + 30.0).abs() < 0.01);
+        // Switching league resets history.
+        assert!(h.record("2026-12-31", &mk("L2", 25.0, 400.0)));
+        assert_eq!(h.days.len(), 1);
+        assert_eq!(h.league, "L2");
     }
 }

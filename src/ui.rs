@@ -21,7 +21,7 @@ use crate::item::{Item, Rarity};
 use crate::killers::Stone;
 use crate::lang::Lang;
 use crate::maps::{self, Danger};
-use crate::ninja::{Rates, Unit};
+use crate::ninja::{RateDay, Rates, Unit};
 use crate::query::{Filter, Tag};
 use crate::session::{Income, Stats, local};
 use crate::stash::{Counted, Pile, Price};
@@ -30,7 +30,7 @@ use crate::tablets::{self, Mark, Verdict};
 use crate::tabs;
 use crate::trade::{self, now};
 use crate::update;
-use crate::wear::{self, Advice, Answer, Wardrobe};
+use crate::wear::{self, Advice, Answer, Comparison, Wardrobe};
 
 /// Panel width in points; the height follows the content up to a limit.
 pub const WIDTH: f32 = 440.0;
@@ -830,6 +830,9 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
     if !why.is_empty() {
         ui.add(Label::new(small(why.join("  ·  "))).truncate());
     }
+    if let Some(cmp) = app.wardrobe.compare(&c.item, a.map(|a| a.place.as_str())) {
+        gear_delta(ui, &cmp);
+    }
     if let Some(a) = a.filter(|a| !a.other_kind && !(a.have.is_empty() && a.miss.is_empty())) {
         ui.collapsing(
             small("Что с гайдом (числа из гайда)"),
@@ -851,6 +854,58 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
         );
     }
     place
+}
+
+fn gear_delta(ui: &mut Ui, cmp: &Comparison) {
+    match cmp {
+        Comparison::NeedsResave { worn_title } => {
+            ui.label(small(format!(
+                "Обнови «Это на мне» на «{worn_title}», чтобы видеть разницу в числах."
+            )));
+        }
+        Comparison::Ready {
+            worn_title, deltas, ..
+        } => {
+            ui.add_space(2.0);
+            Frame::new()
+                .fill(PANEL)
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(small(format!("Сравнение с «{worn_title}»")));
+                    if deltas.is_empty() {
+                        ui.label(small("Основные числа совпадают"));
+                        return;
+                    }
+                    let mut warned = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                        for d in deltas {
+                            warned |= d.warn;
+                            let sign = if d.diff > 0.0 { "+" } else { "" };
+                            let text =
+                                format!("{} {sign}{}{}", d.label, num(d.diff.round()), d.suffix);
+                            let color = if d.diff > 0.0 {
+                                GOOD
+                            } else if d.warn {
+                                BAD
+                            } else {
+                                GOLD
+                            };
+                            ui.label(RichText::new(text).size(12.5).color(color));
+                        }
+                    });
+                    if warned {
+                        ui.label(
+                            RichText::new("Проверь, хватит ли характеристик и сопротивлений")
+                                .size(11.5)
+                                .color(GOLD),
+                        );
+                    }
+                });
+        }
+    }
 }
 
 /// What there is to try, for somebody who has just started. Goes away when
@@ -2309,7 +2364,15 @@ fn guide(ui: &mut Ui, app: &mut App) {
     }
     ui.add_space(2.0);
     let Some(i) = compared else {
-        no_news(ui, app, state, mine.time);
+        scroll()
+            .id_salt("guide-idle")
+            .max_height(ui.available_height())
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                no_news(ui, app, state, mine.time);
+                ui.add_space(8.0);
+                guide_trade(ui, app);
+            });
         return;
     };
     let update = app.guide.is_update(i);
@@ -2423,8 +2486,81 @@ fn guide(ui: &mut Ui, app: &mut App) {
                 let t = format!("Только числа поменялись: {}.", c.numbers.join(", "));
                 ui.label(small(t));
             }
+            ui.add_space(8.0);
+            guide_trade(ui, app);
         });
     app.changes = Some(c);
+}
+
+fn guide_trade(ui: &mut Ui, app: &mut App) {
+    section(ui, "Найти вещи гайда на трейде", None);
+    if app.db.is_none() {
+        ui.label(small("Загружаю базу свойств…"));
+        return;
+    }
+    let Some(offers) = app.guide_offers() else {
+        match app.names_error.clone() {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(small("Загружаю названия для поиска…"));
+                });
+            }
+            Some(e) => {
+                ui.label(
+                    RichText::new(format!("Названия не загрузились: {e}"))
+                        .size(12.0)
+                        .color(BAD),
+                );
+                if ui.button("Повторить").clicked() {
+                    app.retry_names();
+                }
+            }
+        }
+        return;
+    };
+    if offers.is_empty() {
+        ui.label(small("В этом файле гайда не указаны свойства вещей."));
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(small("Бюджет до"));
+        let w = number(&mut app.guide_max_price)
+            .speed(0.5)
+            .range(0.0..=10_000.0)
+            .max_decimals(1);
+        ui.add_sized(vec2(58.0, 22.0), w)
+            .on_hover_text("0 — без ограничения по цене");
+        for (id, name) in [("divine", "бож."), ("chaos", "хаос."), ("exalted", "возв.")]
+        {
+            if ui
+                .selectable_label(app.guide_price_cur == id, RichText::new(name).size(12.0))
+                .clicked()
+            {
+                app.guide_price_cur = id;
+            }
+        }
+    });
+    ui.add_space(2.0);
+    for o in &offers {
+        row(ui, 24.0, rtl(), |ui| {
+            let b = egui::Button::new(RichText::new("Найти").size(12.0));
+            if ui
+                .add_enabled(!app.cfg.league.is_empty(), b)
+                .on_hover_text(&o.subtitle)
+                .clicked()
+            {
+                let url = trade::query_url(app.cfg.lang, &app.cfg.league, &o.body);
+                app.actions.push(Action::Open(url));
+            }
+            ui.with_layout(ltr(), |ui| {
+                let slot = crate::guide::slot_name(&o.slot);
+                let line = format!("{slot}: {}", o.title);
+                ui.add(Label::new(RichText::new(line).size(13.0)).truncate())
+                    .on_hover_text(&o.subtitle);
+            });
+        });
+    }
 }
 
 fn guide_block(ui: &mut Ui, app: &mut App, b: &Block) {
@@ -2548,12 +2684,14 @@ fn session(ui: &mut Ui, app: &mut App) {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs(10));
     let stats = app.session.stats();
+    let finished_maps = stats.as_ref().map_or(0, Stats::finished);
     scroll()
         .id_salt("session")
         .max_height(ui.available_height())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            income(ui, app);
+            income(ui, app, finished_maps);
+            expenses_box(ui, app);
             ui.add_space(4.0);
             match &stats {
                 Some(s) => session_stats(ui, s),
@@ -2658,7 +2796,7 @@ fn past_session(ui: &mut Ui, app: &App, p: &Past) {
     }
 }
 
-fn income(ui: &mut Ui, app: &App) {
+fn income(ui: &mut Ui, app: &App, finished_maps: usize) {
     let key = app.cfg.snapshot.label();
     let Some(i) = app.session.income(&app.stash.tabs, &app.rates) else {
         section(ui, "Доход", None);
@@ -2676,13 +2814,21 @@ fn income(ui: &mut Ui, app: &App) {
         return;
     };
     let color = if i.exalted < 0.0 { BAD } else { GOLD };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let u = total_unit(i.exalted, app);
         icon(ui, app.art(), u.of(i.exalted, &app.rates).0, 32.0);
         ui.label(strong(signed(i.exalted, &app.rates, u), 28.0).color(color));
         if let Some(h) = i.per_hour() {
             let h = signed(h, &app.rates, total_unit(h, app));
-            ui.label(strong(format!("{h} в час"), 15.0));
+            ui.label(strong(format!("{h} в час"), 14.0));
+        }
+        if let Some(m) = i.per_map(finished_maps) {
+            let m = signed(m, &app.rates, total_unit(m, app));
+            ui.label(
+                RichText::new(format!("· {m} за карту"))
+                    .size(13.0)
+                    .color(TEXT),
+            );
         }
     });
     let other = also(i.exalted, &app.rates, total_unit(i.exalted, app));
@@ -2691,9 +2837,16 @@ fn income(ui: &mut Ui, app: &App) {
     }
     // Spending is not a bad session.
     let (came, went) = i.both_ways();
+    let mut flow = vec![];
+    let sum = |ex: f64| money(ex, &app.rates, total_unit(ex, app));
     if came > 0.0 && went > 0.0 {
-        let sum = |ex: f64| money(ex, &app.rates, total_unit(ex, app));
-        ui.label(format!("Пришло {}, ушло {}", sum(came), sum(went)));
+        flow.push(format!("Пришло {}, ушло {}", sum(came), sum(went)));
+    }
+    if i.expenses > 0.0 {
+        flow.push(format!("учтено затрат: -{}", sum(i.expenses)));
+    }
+    if !flow.is_empty() {
+        ui.label(flow.join(" · "));
     }
     ui.label(small(match i.since {
         Some((a, b)) if b.saturating_sub(a) < 600 => {
@@ -2733,6 +2886,85 @@ fn changes(ui: &mut Ui, app: &App, i: &Income) {
     if i.parts.len() > SHOW {
         ui.label(small(format!("и ещё {}", i.parts.len() - SHOW)));
     }
+}
+
+fn expenses_box(ui: &mut Ui, app: &mut App) {
+    let total = app.session.expenses_exalted(&app.rates);
+    let label = if total > 0.0 {
+        format!(
+            "Затраты за сессию (-{})",
+            money(total, &app.rates, total_unit(total, app))
+        )
+    } else {
+        "Учесть затраты (проходки, плитки…)".into()
+    };
+    ui.collapsing(small(label), |ui| {
+        let mut add = false;
+        ui.horizontal(|ui| {
+            let w = number(&mut app.expense_amount)
+                .speed(0.5)
+                .range(0.0..=100_000.0)
+                .max_decimals(1);
+            ui.add_sized(vec2(54.0, 22.0), w);
+            for (id, name) in [("chaos", "хаос."), ("divine", "бож."), ("exalted", "возв.")]
+            {
+                if ui
+                    .selectable_label(app.expense_currency == id, RichText::new(name).size(12.0))
+                    .clicked()
+                {
+                    app.expense_currency = id;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut app.expense_note)
+                    .hint_text(RichText::new("За что (необязательно)").color(DIM))
+                    .desired_width(220.0),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui
+                .add_enabled(app.expense_amount > 0.0, egui::Button::new("Добавить"))
+                .clicked()
+                || enter)
+                && app.expense_amount > 0.0
+            {
+                add = true;
+            }
+        });
+        if add {
+            app.add_expense();
+        }
+        let mut remove = None;
+        for (idx, e) in app.session.expenses.iter().enumerate() {
+            row(ui, 20.0, rtl(), |ui| {
+                if ui
+                    .add(egui::Button::new("×").frame(false))
+                    .on_hover_text("Убрать")
+                    .clicked()
+                {
+                    remove = Some(idx);
+                }
+                let amt = format!(
+                    "-{} {}",
+                    num(e.amount),
+                    currency(&e.currency, app.db.as_deref())
+                );
+                ui.label(RichText::new(amt).size(12.5).color(BAD));
+                ui.with_layout(ltr(), |ui| {
+                    let note = if e.note.is_empty() {
+                        "Затрата"
+                    } else {
+                        &e.note
+                    };
+                    ui.add(Label::new(small(note)).truncate());
+                });
+            });
+        }
+        if let Some(idx) = remove {
+            app.remove_expense(idx);
+        }
+    });
 }
 
 fn session_stats(ui: &mut Ui, s: &Stats) {
@@ -2824,6 +3056,8 @@ fn time_bar(ui: &mut Ui, s: &Stats) {
 // ---------------------------------------------------------------- rates
 
 fn rates(ui: &mut Ui, app: &mut App) {
+    rates_overview(ui, app);
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut app.rate_filter)
@@ -2877,6 +3111,158 @@ fn rates(ui: &mut Ui, app: &mut App) {
                     });
                 });
             }
+        });
+}
+
+fn rate_day_readout(d: &RateDay) -> String {
+    let mut parts = d.date.split('-');
+    let (_, m, day) = (parts.next(), parts.next(), parts.next());
+    let short = match (day, m) {
+        (Some(d), Some(m)) => format!("{d}.{m}"),
+        _ => d.date.clone(),
+    };
+    format!(
+        "{short}: 1 бож. = {} хаоса · {} возв.",
+        num(d.chaos_per_divine),
+        num(d.exalted_per_divine.round())
+    )
+}
+
+fn rates_sparkline(ui: &mut Ui, days: &[RateDay]) {
+    if days.len() < 2 {
+        return;
+    }
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let vals: Vec<f64> = days.iter().map(|d| d.chaos_per_divine).collect();
+    let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (hi - lo).max(0.1);
+    let n = (days.len() - 1) as f32;
+    let at = |i: usize| {
+        let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / n);
+        let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * ((vals[i] - lo) / span) as f32;
+        egui::pos2(x, y)
+    };
+    let pts: Vec<egui::Pos2> = (0..days.len()).map(at).collect();
+    ui.painter()
+        .add(egui::Shape::line(pts.clone(), Stroke::new(1.5_f32, GOLD)));
+    let hovered = resp.hover_pos().map(|pos| {
+        let t = ((pos.x - rect.left() - 4.0) / (rect.width() - 8.0).max(1.0)).clamp(0.0, 1.0);
+        (t * n).round() as usize
+    });
+    if let Some(idx) = hovered {
+        let p = pts[idx];
+        ui.painter().vline(
+            p.x,
+            rect.y_range(),
+            Stroke::new(1.0_f32, GOLD.gamma_multiply(0.45)),
+        );
+        ui.painter().circle_filled(p, 3.5, GOLD);
+        let tip = rate_day_readout(&days[idx]);
+        let font = egui::FontId::proportional(12.0);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.id().with("rate-tip"),
+        ));
+        let galley = painter.layout_no_wrap(tip, font, TEXT);
+        let pad = vec2(7.0, 4.0);
+        let box_size = galley.size() + pad * 2.0;
+        let x = (p.x - box_size.x / 2.0)
+            .clamp(rect.left(), (rect.right() - box_size.x).max(rect.left()));
+        let y = (rect.top() - box_size.y - 4.0).max(4.0);
+        let bg = egui::Rect::from_min_size(egui::pos2(x, y), box_size);
+        painter.rect_filled(bg, CornerRadius::same(4), BG);
+        painter.rect_stroke(
+            bg,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, GOLD.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(bg.min + pad, galley, TEXT);
+    } else if let Some(&last) = pts.last() {
+        ui.painter().circle_filled(last, 2.5, GOLD);
+    }
+}
+
+fn rates_overview(ui: &mut Ui, app: &mut App) {
+    let Some(c_per_d) = app.rates.chaos_per_divine() else {
+        return;
+    };
+    let ex_per_d = app.rates.exalted_per_divine;
+    let ex_per_c = app.rates.exalted_per_chaos().unwrap_or(0.0);
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                icon(ui, app.art(), "divine", 20.0);
+                ui.label(
+                    strong(
+                        format!(
+                            "1 бож. = {} хаоса · {} возв.",
+                            num(c_per_d),
+                            num(ex_per_d.round())
+                        ),
+                        14.0,
+                    )
+                    .color(GOLD),
+                );
+                if app.rate_history.league == app.rates.league
+                    && let Some((pct, days)) = app.rate_history.change_pct(|d| d.chaos_per_divine)
+                    && pct.abs() >= 0.5
+                {
+                    let sign = if pct > 0.0 { "+" } else { "" };
+                    let color = if pct > 0.0 { GOOD } else { BAD };
+                    ui.label(
+                        RichText::new(format!("{sign}{:.0}% за {days} дн", pct))
+                            .size(12.0)
+                            .color(color),
+                    );
+                }
+            });
+            if ex_per_c > 0.0 {
+                ui.label(small(format!("1 хаос = {} возв.", num(ex_per_c))));
+            }
+            if app.rate_history.league == app.rates.league && app.rate_history.days.len() >= 2 {
+                rates_sparkline(ui, &app.rate_history.days);
+            }
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let w = number(&mut app.conv_amount)
+                    .speed(0.5)
+                    .range(0.0..=1_000_000.0)
+                    .max_decimals(2);
+                ui.add_sized(vec2(56.0, 22.0), w);
+                for (id, name) in [("divine", "бож."), ("chaos", "хаос."), ("exalted", "возв.")]
+                {
+                    if ui
+                        .selectable_label(app.conv_currency == id, RichText::new(name).size(12.0))
+                        .clicked()
+                    {
+                        app.conv_currency = id;
+                    }
+                }
+                let in_ex = app.conv_amount * app.rates.exalted(app.conv_currency).unwrap_or(0.0);
+                let mut parts = vec![];
+                if app.conv_currency != "divine" && ex_per_d > 0.0 {
+                    parts.push(format!("{} бож.", num(in_ex / ex_per_d)));
+                }
+                if app.conv_currency != "chaos" && ex_per_c > 0.0 {
+                    parts.push(format!("{} хаос.", num(in_ex / ex_per_c)));
+                }
+                if app.conv_currency != "exalted" {
+                    parts.push(format!("{} возв.", num(in_ex.round())));
+                }
+                if !parts.is_empty() {
+                    ui.label(
+                        RichText::new(format!("= {}", parts.join(" · ")))
+                            .size(12.5)
+                            .color(TEXT),
+                    );
+                }
+            });
         });
 }
 

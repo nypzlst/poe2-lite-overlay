@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::guide::{Guide, Worn as Wish};
 use crate::item::{Item, Rarity};
@@ -33,6 +34,195 @@ const FLASKS: [&str; 9] = [
     "Ultimate",
 ];
 
+/// Key combat, defence, resistance and attribute totals kept for numeric
+/// before/after comparisons against a worn item.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Summary {
+    pub dps: f64,
+    pub armour: f64,
+    pub evasion: f64,
+    pub es: f64,
+    pub ward: f64,
+    pub spirit: f64,
+    pub life: f64,
+    pub mana: f64,
+    pub fire_res: f64,
+    pub cold_res: f64,
+    pub light_res: f64,
+    pub chaos_res: f64,
+    pub strength: f64,
+    pub dexterity: f64,
+    pub intelligence: f64,
+}
+
+impl Summary {
+    pub fn is_empty(&self) -> bool {
+        self.dps == 0.0
+            && self.armour == 0.0
+            && self.evasion == 0.0
+            && self.es == 0.0
+            && self.ward == 0.0
+            && self.spirit == 0.0
+            && self.life == 0.0
+            && self.mana == 0.0
+            && self.fire_res == 0.0
+            && self.cold_res == 0.0
+            && self.light_res == 0.0
+            && self.chaos_res == 0.0
+            && self.strength == 0.0
+            && self.dexterity == 0.0
+            && self.intelligence == 0.0
+    }
+
+    pub fn of(it: &Item) -> Self {
+        let dps = it.phys_dps.unwrap_or(0.0) + it.ele_dps.unwrap_or(0.0);
+        let mut s = Self {
+            dps,
+            armour: it.armour.unwrap_or(0.0),
+            evasion: it.evasion.unwrap_or(0.0),
+            es: it.energy_shield.unwrap_or(0.0),
+            ward: it.ward.unwrap_or(0.0),
+            spirit: it.spirit.unwrap_or(0.0),
+            ..Self::default()
+        };
+        for m in &it.mods {
+            let parsed = text::parse_line(&m.text);
+            let k = &parsed.key;
+            if k.contains("приспешник") || k.contains("minion") || k.contains("bonded") {
+                continue;
+            }
+            let Some(v) = m
+                .stat
+                .as_ref()
+                .and_then(|st| st.value)
+                .or_else(|| parsed.rolls.first().map(|r| r.value))
+            else {
+                continue;
+            };
+            if v == 0.0 {
+                continue;
+            }
+            let flat = !k.contains('%');
+            if flat && (k.contains("к максимуму здоровья") || k.contains("to maximum life"))
+            {
+                s.life += v;
+            } else if flat && (k.contains("к максимуму маны") || k.contains("to maximum mana"))
+            {
+                s.mana += v;
+            } else if flat
+                && it.spirit.is_none()
+                && (k.contains("к духу") || k.contains("to spirit"))
+            {
+                s.spirit += v;
+            } else if (k.contains("сопротивлен") || k.contains("resistance"))
+                && !k.contains("максимальн")
+                && !k.contains("maximum")
+                && !k.contains("пробиван")
+                && !k.contains("penetration")
+                && !k.contains("снижа")
+                && !k.contains("reduced")
+                && !k.contains("порог")
+            {
+                if k.contains("всем стихиям") || k.contains("all elemental") {
+                    s.fire_res += v;
+                    s.cold_res += v;
+                    s.light_res += v;
+                } else {
+                    if k.contains("огн") || k.contains("fire") {
+                        s.fire_res += v;
+                    }
+                    if k.contains("холод") || k.contains("cold") {
+                        s.cold_res += v;
+                    }
+                    if k.contains("молни") || k.contains("lightning") {
+                        s.light_res += v;
+                    }
+                    if k.contains("хаос") || k.contains("chaos") {
+                        s.chaos_res += v;
+                    }
+                }
+            } else if flat && !k.contains("требован") && !k.contains("requirement") {
+                if k.contains("ко всем характеристикам")
+                    || k.contains("к характеристикам")
+                    || k.contains("to all attributes")
+                {
+                    s.strength += v;
+                    s.dexterity += v;
+                    s.intelligence += v;
+                } else {
+                    if k.contains("к силе") || k.contains("силе и") || k.contains("strength")
+                    {
+                        s.strength += v;
+                    }
+                    if k.contains("к ловкости")
+                        || k.contains("ловкости и")
+                        || k.contains("dexterity")
+                    {
+                        s.dexterity += v;
+                    }
+                    if k.contains("к интеллекту")
+                        || k.contains("интеллекту и")
+                        || k.contains("intelligence")
+                    {
+                        s.intelligence += v;
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delta {
+    pub label: &'static str,
+    pub diff: f64,
+    pub suffix: &'static str,
+    /// True for losses on resistances or attributes (can break cap/reqs).
+    pub warn: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Comparison {
+    Ready {
+        worn_title: String,
+        place: String,
+        deltas: Vec<Delta>,
+    },
+    /// The worn item was saved before numeric summaries existed.
+    NeedsResave { worn_title: String },
+}
+
+pub fn compare_summary(new: &Summary, old: &Summary) -> Vec<Delta> {
+    let rows = [
+        ("УВС", new.dps - old.dps, "", false),
+        ("ЭЩ", new.es - old.es, "", false),
+        ("Броня", new.armour - old.armour, "", false),
+        ("Уклон.", new.evasion - old.evasion, "", false),
+        ("Барьер", new.ward - old.ward, "", false),
+        ("Дух", new.spirit - old.spirit, "", true),
+        ("Здоровье", new.life - old.life, "", false),
+        ("Мана", new.mana - old.mana, "", false),
+        ("Огонь", new.fire_res - old.fire_res, "%", true),
+        ("Холод", new.cold_res - old.cold_res, "%", true),
+        ("Молния", new.light_res - old.light_res, "%", true),
+        ("Хаос", new.chaos_res - old.chaos_res, "%", true),
+        ("Сила", new.strength - old.strength, "", true),
+        ("Ловк.", new.dexterity - old.dexterity, "", true),
+        ("Инт.", new.intelligence - old.intelligence, "", true),
+    ];
+    rows.into_iter()
+        .filter(|(_, d, _, _)| d.abs() >= 0.5)
+        .map(|(label, diff, suffix, important)| Delta {
+            label,
+            diff,
+            suffix,
+            warn: important && diff < 0.0,
+        })
+        .collect()
+}
+
 /// What is left of an item the player has shown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Shown {
@@ -44,6 +234,9 @@ pub struct Shown {
     /// Only for flasks and charms, where it matters more than modifiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    /// Numeric combat/defence/resist/attribute totals for stat-delta display.
+    #[serde(default, skip_serializing_if = "Summary::is_empty")]
+    pub summary: Summary,
 }
 
 impl Shown {
@@ -60,6 +253,7 @@ impl Shown {
             title,
             stats: it.mods.iter().filter_map(one).collect(),
             base: is_small(it).then(|| it.base.clone()),
+            summary: Summary::of(it),
         }
     }
 
@@ -91,6 +285,46 @@ impl Wardrobe {
     pub fn save(&self) {
         let _ = store::save(FILE, self);
     }
+
+    /// Compares `it` numerically against what is currently worn in the same slot.
+    /// Works even when no build guide is selected.
+    pub fn compare(&self, it: &Item, preferred_place: Option<&str>) -> Option<Comparison> {
+        if !is_gear(it) || it.unidentified || is_small(it) {
+            return None;
+        }
+        let slots = places(it);
+        if slots.is_empty() {
+            return None;
+        }
+        let this = Shown::new(it);
+        // Never compare an item with itself if already marked as worn.
+        if slots
+            .iter()
+            .filter_map(|p| self.worn.get(*p))
+            .any(|w| same_shown(w, &this))
+        {
+            return None;
+        }
+        let place = preferred_place
+            .filter(|p| slots.contains(p) && self.worn.contains_key(*p))
+            .or_else(|| slots.iter().copied().find(|p| self.worn.contains_key(*p)))?;
+        let worn = self.worn.get(place)?;
+        if worn.summary.is_empty() {
+            return Some(Comparison::NeedsResave {
+                worn_title: worn.title.clone(),
+            });
+        }
+        let deltas = compare_summary(&this.summary, &worn.summary);
+        Some(Comparison::Ready {
+            worn_title: worn.title.clone(),
+            place: place.to_owned(),
+            deltas,
+        })
+    }
+}
+
+fn same_shown(a: &Shown, b: &Shown) -> bool {
+    a.title == b.title && a.unique == b.unique && a.stats == b.stats && a.base == b.base
 }
 
 /// Places of the guide where such a thing can be worn.
@@ -279,7 +513,7 @@ fn charm(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Advice {
     let of_guide = |s: &&Wish| s.slot.starts_with("Charm");
     let wishes: Vec<&Wish> = g.slots.iter().filter(of_guide).collect();
     let worn: Vec<&Shown> = CHARMS.iter().filter_map(|p| w.worn.get(*p)).collect();
-    let on = worn.contains(&this);
+    let on = worn.iter().any(|w| same_shown(w, this));
     let mut a = Advice::about(CHARMS[0]);
     if wishes.is_empty() {
         if on {
@@ -374,7 +608,7 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
     let mut all: Vec<(f64, Advice)> = vec![];
     for place in places(it) {
         let worn = w.worn.get(*place);
-        let on = worn == Some(&this);
+        let on = worn.is_some_and(|x| same_shown(x, &this));
         let mut matched_place = false;
         for s in g.slots.iter().filter(|s| about(s, place)) {
             let mut a = Advice::about(place);
@@ -456,4 +690,210 @@ pub fn advise(it: &Item, g: &Guide, w: &Wardrobe, n: &Names, db: &Db) -> Option<
     }
     let best = all.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
     Some(best.map_or_else(|| Advice::about(places(it)[0]), |b| b.1))
+}
+
+/// Ready-to-open trade query built from one gear slot of the build guide.
+#[derive(Clone, Debug)]
+pub struct GuideOffer {
+    pub slot: String,
+    pub title: String,
+    pub subtitle: String,
+    pub body: Value,
+}
+
+fn slot_category(s: &Wish, n: &Names) -> Option<&'static str> {
+    match s.slot.as_str() {
+        "Helm1" => Some("armour.helmet"),
+        "BodyArmour1" => Some("armour.chest"),
+        "Gloves1" => Some("armour.gloves"),
+        "Boots1" => Some("armour.boots"),
+        "Amulet1" => Some("accessory.amulet"),
+        "Belt1" => Some("accessory.belt"),
+        "Ring1" | "Ring2" => Some("accessory.ring"),
+        "Flask1" | "Flask2" => Some(flask(s, n)),
+        slot if slot.starts_with("Charm") => Some("flask.charm"),
+        slot if slot.starts_with("Jewel") => Some("jewel"),
+        "Weapon1" | "Weapon2" | "Offhand1" | "Offhand2" => {
+            let class = n.kinds.get(&text::name_key(&s.base))?;
+            category(class)
+        }
+        _ => None,
+    }
+}
+
+/// Turns each configured gear slot in the build guide into a trade-site query
+/// ready to open in the browser (`?q=...`), using a `count` group for rare
+/// slots so searches actually find affordable upgrades.
+pub fn guide_offers(
+    g: &Guide,
+    status: &str,
+    max_price: Option<(f64, &str)>,
+    n: &Names,
+    db: &Db,
+) -> Vec<GuideOffer> {
+    let mut out = vec![];
+    for s in &g.slots {
+        let cat = slot_category(s, n);
+        let mut groups: Map<String, Value> = Map::new();
+        let mut put = |group: &str, id: &str, v: Value| {
+            groups
+                .entry(group)
+                .or_insert_with(|| json!({"filters": {}}))["filters"][id] = v;
+        };
+        if let Some((max, cur)) = max_price
+            && max > 0.0
+        {
+            put("trade_filters", "price", json!({"option": cur, "max": max}));
+        }
+        if let Some(u) = named(s, n) {
+            put("type_filters", "rarity", json!({"option": "unique"}));
+            let q = json!({
+                "status": {"option": status},
+                "name": u,
+                "stats": [{"type": "and", "filters": []}],
+                "filters": groups,
+            });
+            out.push(GuideOffer {
+                slot: s.slot.clone(),
+                title: u,
+                subtitle: "Уникальный предмет".into(),
+                body: json!({"query": q, "sort": {"price": "asc"}}),
+            });
+            continue;
+        }
+        if s.mods.is_empty() {
+            continue;
+        }
+        let mut stat_filters = vec![];
+        let mut seen_ids = vec![];
+        let mut preview = vec![];
+        for m in &s.mods {
+            let own = n.modifier(m);
+            let Some(stat) = db.find(Kind::Explicit, cat, &own) else {
+                continue;
+            };
+            let Some(id) = stat.ids.first() else {
+                continue;
+            };
+            if seen_ids.contains(id) {
+                continue;
+            }
+            seen_ids.push(id.clone());
+            stat_filters.push(json!({"id": id, "value": {}}));
+            if preview.len() < 3 {
+                preview.push(label(&own));
+            }
+        }
+        if stat_filters.is_empty() && cat.is_none() {
+            continue;
+        }
+        if let Some(c) = cat {
+            put("type_filters", "category", json!({"option": c}));
+        }
+        let mut stats = vec![];
+        let count_min = if stat_filters.is_empty() {
+            stats.push(json!({"type": "and", "filters": []}));
+            0
+        } else {
+            let min = stat_filters.len().clamp(1, 3);
+            stats.push(json!({
+                "type": "count",
+                "value": {"min": min},
+                "filters": stat_filters,
+            }));
+            min
+        };
+        let q = json!({
+            "status": {"option": status},
+            "stats": stats,
+            "filters": groups,
+        });
+        let title = if !s.base.is_empty() {
+            n.base(&s.base)
+        } else {
+            crate::guide::slot_name(&s.slot).to_owned()
+        };
+        let subtitle = if count_min > 0 {
+            format!(
+                "от {count_min} из {} свойств: {}",
+                seen_ids.len(),
+                preview.join(", ")
+            )
+        } else {
+            "По категории".into()
+        };
+        out.push(GuideOffer {
+            slot: s.slot.clone(),
+            title,
+            subtitle,
+            body: json!({"query": q, "sort": {"price": "asc"}}),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Mod;
+    use crate::statdb::StatMatch;
+
+    fn mk_mod(text: &str, value: f64) -> Mod {
+        Mod {
+            kind: Kind::Explicit,
+            affix: None,
+            tier: None,
+            text: text.into(),
+            stat: Some(StatMatch {
+                ids: vec!["explicit.x".into()],
+                value: Some(value),
+                range: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn summary_and_deltas_detect_resists_and_attribute_losses() {
+        let old = Item {
+            category: Some("armour.chest"),
+            rarity: Rarity::Rare,
+            base: "Vaal Regalia".into(),
+            energy_shield: Some(600.0),
+            mods: vec![
+                mk_mod("+40% к сопротивлению огню", 40.0),
+                mk_mod("+15% к сопротивлению всем стихиям", 15.0),
+                mk_mod("+28 к силе", 28.0),
+                mk_mod("+20 к интеллекту", 20.0),
+                mk_mod("Приспешники имеют +25% к сопротивлению всем стихиям", 25.0),
+            ],
+            ..Item::default()
+        };
+        let new = Item {
+            category: Some("armour.chest"),
+            rarity: Rarity::Rare,
+            base: "Vaal Regalia".into(),
+            energy_shield: Some(850.0),
+            mods: vec![
+                mk_mod("+30% к сопротивлению огню", 30.0),
+                mk_mod("+35 к интеллекту", 35.0),
+            ],
+            ..Item::default()
+        };
+        let mut w = Wardrobe::default();
+        w.worn.insert("BodyArmour1".into(), Shown::new(&old));
+        let Some(Comparison::Ready { deltas, .. }) = w.compare(&new, Some("BodyArmour1")) else {
+            panic!("expected ready comparison");
+        };
+        let find = |l: &str| deltas.iter().find(|d| d.label == l).cloned();
+        assert_eq!(find("ЭЩ").unwrap().diff, 250.0);
+        let fire = find("Огонь").unwrap();
+        assert_eq!(fire.diff, -25.0);
+        assert!(fire.warn);
+        let str_d = find("Сила").unwrap();
+        assert_eq!(str_d.diff, -28.0);
+        assert!(str_d.warn);
+        assert_eq!(find("Инт.").unwrap().diff, 15.0);
+        // Same item against itself returns None.
+        assert!(w.compare(&old, Some("BodyArmour1")).is_none());
+    }
 }
