@@ -5,6 +5,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use crate::http::Client;
 use crate::icons;
@@ -133,8 +136,23 @@ impl Book {
         let mut best: Vec<(f32, &Known)> = self.known.iter().map(|k| (first(k), k)).collect();
         best.sort_by(|a, b| b.0.total_cmp(&a.0));
         best.truncate(8);
+        // Fast path: an already-crisp centre match with clear separation does
+        // not need all 25 sub-pixel shifts.
+        if let Some([(score, top), (next, _)]) = best.first_chunk::<2>()
+            && *score >= 0.94
+            && (1.0 - *next) > (1.0 - *score) * 1.5
+        {
+            return Some(Match {
+                ids: top.ids.clone(),
+                score: *score,
+                sure: true,
+            });
+        }
         let step = (side / 34.0).max(0.5);
         for i in 0..25 {
+            if i == 12 {
+                continue; // (0, 0) was already evaluated above
+            }
             let (dx, dy) = ((i % 5) as f32 - 2.0, (i / 5) as f32 - 2.0);
             let near = look(dx * step, dy * step);
             for (score, k) in &mut best {
@@ -210,28 +228,59 @@ pub fn load(want: &Wanted, tell: &(dyn Fn(usize, usize) + Sync)) -> Result<Book,
         .map(|(p, _)| p)
         .filter(|p| !have.contains_key(*p))
         .collect();
-    let http = Client::new()?;
-    let mut failed = None;
-    for (i, path) in missing.iter().enumerate() {
-        match icons::fetch(&http, path) {
-            Ok(Some((w, h, px))) if w == h => {
-                have.insert((*path).clone(), icon(w, &px));
-            }
-            Ok(_) => {
-                have.insert((*path).clone(), [0; BYTES]);
-            }
-            Err(e) => {
-                failed = Some(e);
-                break;
-            }
+    let http = Client::shared()?;
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let results: Mutex<Vec<(String, Raw)>> = Mutex::new(Vec::with_capacity(missing.len()));
+    let failed: Mutex<Option<String>> = Mutex::new(None);
+    let workers = missing.len().clamp(1, 6);
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&path) = missing.get(i) else {
+                        break;
+                    };
+                    match icons::fetch(&http, path) {
+                        Ok(Some((w, h, px))) if w == h => {
+                            if let Ok(mut g) = results.lock() {
+                                g.push((path.clone(), icon(w, &px)));
+                            }
+                        }
+                        Ok(_) => {
+                            if let Ok(mut g) = results.lock() {
+                                g.push((path.clone(), [0; BYTES]));
+                            }
+                        }
+                        Err(e) => {
+                            stop.store(true, Ordering::Relaxed);
+                            if let Ok(mut f) = failed.lock()
+                                && f.is_none()
+                            {
+                                *f = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % 8 == 0 || n == missing.len() {
+                        tell(n, missing.len());
+                    }
+                }
+            });
         }
-        if i % 8 == 0 {
-            tell(i, missing.len());
+    });
+    if let Ok(mut g) = results.lock() {
+        for (p, raw) in g.drain(..) {
+            have.insert(p, raw);
         }
     }
+    let failed = failed.into_inner().ok().flatten();
     // What has arrived is kept even if the connection broke.
     let tmp = file.with_extension("tmp");
-    let _ = fs::write(&tmp, write(&have)).and_then(|()| fs::rename(&tmp, &file));
+    let _ = fs::write(&tmp, write(&have)).and_then(|()| store::rename_retry(&tmp, &file));
     match failed {
         Some(e) => Err(e),
         None => Ok(book(want, &have)),

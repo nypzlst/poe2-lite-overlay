@@ -137,14 +137,55 @@ pub fn save_cached<T: Serialize>(name: &str, value: &T) -> io::Result<()> {
 }
 
 fn read<T: DeserializeOwned>(file: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(file).ok()?).ok()
+    if let Ok(bytes) = fs::read(file)
+        && let Ok(v) = serde_json::from_slice(&bytes)
+    {
+        return Some(v);
+    }
+    // Automatic recovery from `.bak` if the main file was damaged mid-sync.
+    let bak = file.with_extension("bak");
+    serde_json::from_slice(&fs::read(bak).ok()?).ok()
 }
 
-/// Writes to a temporary file first, so a crash cannot leave half a file.
+/// Renames `from` -> `to`, retrying briefly when OneDrive or antivirus
+/// temporarily locks the target on Windows.
+pub fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let delays = [20u64, 40, 80, 120, 180, 250];
+    let mut last = None;
+    for (i, &ms) in delays.iter().enumerate() {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32));
+                if !retryable || i + 1 == delays.len() {
+                    last = Some(e);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+    }
+    // Last-resort copy when an external watcher blocks atomic rename.
+    match fs::copy(from, to) {
+        Ok(_) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(_) => Err(last.unwrap_or_else(|| io::Error::other("rename failed"))),
+    }
+}
+
+/// Writes to a temporary file first, keeping a `.bak` backup of the previous
+/// version so a crash or OneDrive conflict cannot wipe player data.
 fn write<T: Serialize>(file: &Path, value: &T) -> io::Result<()> {
     let tmp = file.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(value)?)?;
-    fs::rename(tmp, file)
+    let data = serde_json::to_vec(value)?;
+    fs::write(&tmp, &data)?;
+    if file.exists() {
+        let _ = fs::copy(file, file.with_extension("bak"));
+    }
+    rename_retry(&tmp, file)
 }
 
 /// Keeps the last unrecognised screenshot so that a problem can be looked into.
@@ -261,6 +302,10 @@ mod tests {
     fn tests_stay_away_from_the_players_folder() {
         assert!(dir().starts_with(std::env::temp_dir()) && cache() == dir());
         save("probe.json", &1).unwrap();
+        assert_eq!(load::<i32>("probe.json"), Some(1));
+        // Overwriting creates a `.bak` that recovers if the primary gets corrupted.
+        save("probe.json", &2).unwrap();
+        fs::write(dir().join("probe.json"), b"{corrupt").unwrap();
         assert_eq!(load::<i32>("probe.json"), Some(1));
     }
 

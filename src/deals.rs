@@ -112,8 +112,8 @@ fn tidy(s: &str, max: usize) -> String {
 /// Wording of the trade site in one language.
 struct Words {
     russian: bool,
-    start: &'static str,
-    price: &'static str,
+    starts: &'static [&'static str],
+    prices: &'static [&'static str],
     league: &'static str,
     tab: &'static str,
     column: &'static str,
@@ -123,8 +123,11 @@ struct Words {
 const WORDS: [Words; 2] = [
     Words {
         russian: true,
-        start: "Здравствуйте, хочу купить у вас ",
-        price: " за ",
+        starts: &[
+            "Здравствуйте, хочу купить у вас ",
+            "Здравствуйте, хочу купить ваши ",
+        ],
+        prices: &[" за мои ", " за "],
         league: " в лиге ",
         tab: " (секция \"",
         column: "\"; позиция: ",
@@ -132,8 +135,8 @@ const WORDS: [Words; 2] = [
     },
     Words {
         russian: false,
-        start: "Hi, I would like to buy your ",
-        price: " listed for ",
+        starts: &["Hi, I would like to buy your ", "Hi, I'd like to buy your "],
+        prices: &[" listed for ", " for my "],
         league: " in ",
         tab: " (stash tab \"",
         column: "\"; position: left ",
@@ -180,7 +183,11 @@ impl Request {
         let (who, text) = rest.split_once(": ")?;
         // `<TAG> Name` for members of a guild.
         let who = who.rsplit(' ').next()?;
-        let Some(w) = WORDS.iter().find(|w| text.starts_with(w.start)) else {
+        let Some((w, text)) = WORDS.iter().find_map(|w| {
+            w.starts
+                .iter()
+                .find_map(|s| Some((w, text.strip_prefix(s)?)))
+        }) else {
             // The site writes to a seller in the seller's own language.
             return if incoming {
                 None
@@ -188,7 +195,6 @@ impl Request {
                 Self::foreign(who, text)
             };
         };
-        let text = &text[w.start.len()..];
 
         let (head, place, mut extra) = match text.rfind(w.tab).and_then(|i| {
             let (tab, at) = text[i + w.tab.len()..].rsplit_once(w.column)?;
@@ -205,9 +211,10 @@ impl Request {
             // Something like `in Standard. Can you do 5?`
             extra = league.split_once(['.', ',']).map_or("", |(_, e)| e);
         }
-        let priced = what
-            .rsplit_once(w.price)
-            .and_then(|(item, p)| Some((item, price(p)?)));
+        let priced = w.prices.iter().find_map(|sep| {
+            let (item, p) = what.rsplit_once(sep)?;
+            Some((item, price(p)?))
+        });
         let (item, price) = match priced {
             Some((item, p)) => (item, Some(p)),
             None => (what, None),
@@ -228,7 +235,11 @@ impl Request {
     /// everywhere, the rest is shown the way it is.
     fn foreign(who: &str, text: &str) -> Option<Self> {
         const COINS: [&str; 6] = ["exalted", "divine", "chaos", "regal", "vaal", "mirror"];
-        let (head, at) = text.trim_end().strip_suffix(')')?.rsplit_once(" (")?;
+        let trimmed = text.trim_end();
+        let close = trimmed.rfind(')')?;
+        let (before_close, trailing) = trimmed.split_at(close);
+        let extra = tidy(trailing.trim_start_matches(')'), 90);
+        let (head, at) = before_close.rsplit_once(" (")?;
         let (_, at) = at.rsplit_once(['"', '”', '»'])?;
         let numbers = at.split(|c: char| !c.is_ascii_digit());
         if numbers.filter(|n| !n.is_empty()).count() != 2 {
@@ -250,7 +261,7 @@ impl Request {
             item: tidy(known.unwrap_or(head), 160),
             price: Some(price),
             place: None,
-            extra: String::new(),
+            extra,
             russian: false,
         })
     }
@@ -736,5 +747,31 @@ mod tests {
         assert!(!d.refresh(dir.to_str().unwrap(), now));
         assert!(d.list.is_empty());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_whispers_and_foreign_trailing_notes_are_parsed() {
+        let en = Request::parse(
+            "@From Trader: Hi, I'd like to buy your 10 Chaos Orb for my 1 divine in Standard",
+        )
+        .unwrap();
+        assert!(en.incoming);
+        assert_eq!(en.item, "10 Chaos Orb");
+        assert_eq!(en.price, Some((1.0, "divine".into())));
+
+        let ru = Request::parse(
+            "@От Покупатель: Здравствуйте, хочу купить ваши 5 Сфера возвышения за мои 2 chaos в лиге Standard",
+        )
+        .unwrap();
+        assert!(ru.incoming);
+        assert_eq!(ru.price, Some((2.0, "chaos".into())));
+
+        let fr = Request::parse(
+            "@To Vendeur: Bonjour, je souhaiterais t'acheter Mageblood pour 20 divine dans Standard (onglet \"sell\"; position: 1, 2) offer 18d?",
+        )
+        .unwrap();
+        assert_eq!(fr.item, "Mageblood");
+        assert_eq!(fr.price, Some((20.0, "divine".into())));
+        assert_eq!(fr.extra, "offer 18d?");
     }
 }

@@ -323,7 +323,7 @@ impl Log {
                 s.runs[i].deaths += 1;
             }
         }
-        s.runs.retain(|r| r.now || r.time >= SHORT);
+        s.runs.retain(|r| r.now || r.time >= SHORT || r.deaths > 0);
         for (t, name, level) in self
             .levels
             .iter()

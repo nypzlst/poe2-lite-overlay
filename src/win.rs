@@ -1019,7 +1019,7 @@ impl Host {
         };
         self.app.check_updates(false);
         let (x, y, w, h) = area;
-        let (scale, pw) = self.fit(h);
+        let (scale, pw) = self.fit(h, false);
         if !self.panel() {
             // Beside the inventory or the stash, never on top of the item.
             let side = (h as f32 * SIDE) as i32;
@@ -1105,9 +1105,16 @@ impl Host {
 
     /// Makes the surface fit a game `h` pixels high. Returns the scale and the
     /// width of the window.
-    fn fit(&mut self, h: i32) -> (f32, i32) {
+    fn fit(&mut self, h: i32, small: bool) -> (f32, i32) {
         let scale = (h as f32 / 1080.0).clamp(0.75, 3.0) * self.app.cfg.scale;
-        let (pw, ph) = ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32);
+        let (pw, ph) = if small {
+            (
+                (ui::NARROW * scale).ceil() as i32,
+                (h as f32 * 0.45).ceil() as i32,
+            )
+        } else {
+            ((ui::WIDTH * scale).ceil() as i32, (h as f32 * 0.86) as i32)
+        };
         if self.surface.w != pw || self.surface.h != ph {
             self.surface = Surface::new(pw, ph);
             self.drawn.clear();
@@ -1120,7 +1127,7 @@ impl Host {
     /// may be read from the screen for it.
     fn show_deals(&mut self, after: &mut Vec<After>) {
         let (x, y, w, h) = self.game_rect().unwrap_or_else(work_area);
-        let (scale, _) = self.fit(h);
+        let (scale, _) = self.fit(h, true);
         self.app.small = true;
         // Between the stash and the inventory, both may be open.
         let pw = self.width();
@@ -1187,19 +1194,54 @@ impl Host {
             return;
         }
         self.soon = false;
-        // A click changes state that the same frame has already drawn.
-        let (mut again, mut dirty) = (true, false);
+        // A click changes state that the same frame has already drawn. Run up
+        // to 3 egui layout passes, but tessellate and rasterize only ONCE after
+        // layout settles.
+        let mut again = true;
+        let mut textures_changed = false;
+        let mut to_free = vec![];
+        let mut last_out = None;
         for _ in 0..3 {
-            let changed;
-            (again, changed) = self.frame();
-            dirty |= changed;
+            let (want_again, out) = self.run_egui();
+            again = want_again;
+            if !out.textures_delta.set.is_empty() {
+                textures_changed = true;
+            }
+            self.painter.set_textures(&out.textures_delta);
+            if !out.textures_delta.free.is_empty() {
+                to_free.push(out.textures_delta);
+            }
+            last_out = Some((out.shapes, out.pixels_per_point));
             self.after_app(after);
             if !again || !self.visible {
                 break;
             }
         }
         if self.visible && self.app.small && self.app.deals.list.is_empty() {
+            for delta in to_free {
+                self.painter.free_textures(&delta);
+            }
             return self.hide(after);
+        }
+        let mut dirty = false;
+        if self.visible
+            && let Some((shapes, ppp)) = last_out
+        {
+            let changed = textures_changed || shapes != self.drawn;
+            if changed && !self.surface.bits.is_null() {
+                self.drawn.clone_from(&shapes);
+                let meshes = self.ctx.tessellate(shapes, ppp);
+                let mut c = Canvas {
+                    width: self.surface.w as usize,
+                    height: self.surface.h as usize,
+                    pixels: self.surface.pixels(),
+                };
+                self.painter.paint(&mut c, ppp, &meshes);
+                dirty = true;
+            }
+        }
+        for delta in to_free {
+            self.painter.free_textures(&delta);
         }
         if self.visible {
             if dirty {
@@ -1216,9 +1258,9 @@ impl Host {
         }
     }
 
-    /// Runs egui once. Returns whether it wants another pass right away and
-    /// whether the picture has changed.
-    fn frame(&mut self) -> (bool, bool) {
+    /// Runs egui once without rasterizing yet. Returns whether another layout
+    /// pass is wanted immediately, along with egui's `FullOutput`.
+    fn run_egui(&mut self) -> (bool, egui::FullOutput) {
         let size = vec2(self.surface.w as f32, self.surface.h as f32) / self.scale;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -1233,24 +1275,10 @@ impl Host {
         }
         let app = &mut self.app;
         let out = self.ctx.run(input, |ctx| ui::show(ctx, app, size.y));
-        self.painter.set_textures(&out.textures_delta);
-        let (w, h) = (self.surface.w as usize, self.surface.h as usize);
-        let changed = !out.textures_delta.is_empty() || out.shapes != self.drawn;
-        if changed && !self.surface.bits.is_null() {
-            self.drawn.clone_from(&out.shapes);
-            let shapes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-            let mut c = Canvas {
-                width: w,
-                height: h,
-                pixels: self.surface.pixels(),
-            };
-            self.painter.paint(&mut c, out.pixels_per_point, &shapes);
-        }
-        self.painter.free_textures(&out.textures_delta);
         self.cursor = out.platform_output.cursor_icon;
-        for c in out.platform_output.commands {
+        for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(t) = c {
-                clip::set_text(self.hwnd, &t);
+                clip::set_text(self.hwnd, t);
             }
         }
         let delay = out
@@ -1265,7 +1293,7 @@ impl Host {
             }
             _ => false,
         };
-        (again, changed)
+        (again, out)
     }
 
     /// The player has chosen a file, or has changed their mind.
@@ -1287,14 +1315,21 @@ impl Host {
         self.origin = at;
         let width = self.width();
         if !on_screen(at, width, self.scale) {
-            // Its title must stay within reach.
+            // Keep the title bar reachable on all 4 edges of the nearest monitor.
             let r = RECT {
                 left: at.0,
                 top: at.1,
                 right: at.0 + width,
                 bottom: at.1 + self.surface.h,
             };
-            self.origin.1 = monitor(&r).map_or(0, |m| at.1.max(m.top));
+            if let Some(m) = monitor(&r) {
+                let keep_x = (80.0 * self.scale) as i32;
+                let keep_y = (32.0 * self.scale) as i32;
+                self.origin.0 = at.0.clamp(m.left - width + keep_x, m.right - keep_x);
+                self.origin.1 = at.1.clamp(m.top, (m.bottom - keep_y).max(m.top));
+            } else {
+                self.origin.1 = at.1.max(0);
+            }
             self.present();
         }
         if self.app.small {
@@ -1349,6 +1384,14 @@ impl Host {
                 Action::Apply => {
                     if let Err(e) = store::save("config.json", &self.app.cfg) {
                         self.app.note = Some(format!("Настройки не сохранились: {e}"));
+                    }
+                    if self.visible {
+                        let h = self.view().map_or_else(|| work_area().3, |r| r.3);
+                        let old_w = self.surface.w;
+                        self.fit(h, self.app.small);
+                        if self.surface.w != old_w {
+                            self.repaint_soon();
+                        }
                     }
                     if self.hotkeys {
                         self.set_hotkeys(true);

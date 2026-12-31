@@ -98,6 +98,12 @@ enum Reply {
     /// How many pictures of currency have arrived, out of how many.
     Pictures(usize, usize),
     Book(Result<Book, String>),
+    Counted {
+        pic: Picture,
+        time: u64,
+        found: Option<tabs::Found>,
+        book_ready: bool,
+    },
     Names(Lang, Result<Box<Names>, String>),
     Updated(Result<Option<String>, String>),
 }
@@ -217,13 +223,13 @@ pub struct App {
     pub autostart: bool,
     pub actions: Vec<Action>,
     pub today: fn() -> String,
-    reader: Reader,
+    reader: Arc<Reader>,
     /// The tab whose currency is listed.
     pub open: Option<u64>,
     /// Digits of the last screenshot, for learning from corrections: the tab
     /// and one entry per pile, if it lies in a single cell.
     readings: (u64, Vec<Option<Number>>),
-    book: Option<Book>,
+    book: Option<Arc<Book>>,
     /// Loading: done, out of.
     pub book_busy: Option<(usize, usize)>,
     /// A screenshot that waits for the pictures, and its time.
@@ -318,7 +324,7 @@ impl App {
             autostart: false,
             actions: vec![],
             today,
-            reader: Reader::new(store::load("digits.json").unwrap_or_default()),
+            reader: Arc::new(Reader::new(store::load("digits.json").unwrap_or_default())),
             open: None,
             readings: (0, vec![]),
             book: None,
@@ -406,7 +412,7 @@ impl App {
                     self.book_busy = None;
                     match r {
                         Ok(b) => {
-                            self.book = Some(b);
+                            self.book = Some(Arc::new(b));
                             self.count_waiting();
                         }
                         Err(e) => {
@@ -417,6 +423,14 @@ impl App {
                             ));
                         }
                     }
+                }
+                Reply::Counted {
+                    pic,
+                    time,
+                    found,
+                    book_ready,
+                } => {
+                    self.finish_count_tab(pic, time, found, book_ready);
                 }
                 Reply::Names(lang, r) => {
                     self.names_busy = false;
@@ -568,7 +582,7 @@ impl App {
             self.wake.clone(),
         );
         thread::spawn(move || {
-            let r = Client::new().and_then(|c| Rates::load(&c, &league));
+            let r = Client::shared().and_then(|c| Rates::load(&c, &league));
             let _ = out.send(Reply::Rates(r));
             wake();
         });
@@ -588,7 +602,7 @@ impl App {
         self.update_time = Some(Instant::now());
         let (out, wake) = (self.reply_to.clone(), self.wake.clone());
         thread::spawn(move || {
-            let r = Client::new().and_then(|c| update::run(&c));
+            let r = Client::shared().and_then(|c| update::run(&c));
             let _ = out.send(Reply::Updated(r));
             wake();
         });
@@ -752,7 +766,7 @@ impl App {
             return;
         };
         let want = db.pictures();
-        self.book = pictures::kept(&want);
+        self.book = pictures::kept(&want).map(Arc::new);
         if self.book.is_some() {
             return;
         }
@@ -773,14 +787,33 @@ impl App {
         if self.book.is_none() {
             self.want_book();
         }
-        let Some(got) = tabs::look(&p, &self.reader, self.book.as_ref()) else {
+        if self.book_busy.is_none() {
+            self.note = Some("Считаю вкладку…".into());
+        }
+        let reader = Arc::clone(&self.reader);
+        let book = self.book.clone();
+        let book_ready = book.is_some();
+        let (out, wake) = (self.reply_to.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let found = tabs::look(&p, &reader, book.as_deref());
+            let _ = out.send(Reply::Counted {
+                pic: p,
+                time,
+                found,
+                book_ready,
+            });
+            wake();
+        });
+    }
+
+    fn finish_count_tab(&mut self, p: Picture, time: u64, found: Option<tabs::Found>, ready: bool) {
+        let Some(got) = found else {
             self.note = Some(
                 "Не вижу вкладки тайника. Открой её, убери курсор с вещей и нажми ещё раз.".into(),
             );
             let _ = store::save_picture("last-shot.bmp", &p);
             return;
         };
-        let ready = self.book.is_some();
         if ready {
             self.report(&got, p.height < vision::TINY);
             if got.strangers > 0 {
@@ -858,7 +891,7 @@ impl App {
             return;
         }
         if let Some(Some(n)) = self.readings.1.get(pile)
-            && self.reader.learn(n, count)
+            && Arc::make_mut(&mut self.reader).learn(n, count)
         {
             let _ = store::save("digits.json", &self.reader.learned());
         }
@@ -1033,7 +1066,7 @@ impl App {
         let (out, wake) = (self.reply_to.clone(), self.wake.clone());
         let lang = self.cfg.lang;
         thread::spawn(move || {
-            let r = Client::new().and_then(|c| Names::load(&c, lang));
+            let r = Client::shared().and_then(|c| Names::load(&c, lang));
             let _ = out.send(Reply::Names(lang, r.map(Box::new)));
             wake();
         });
@@ -1124,7 +1157,7 @@ fn stash_file(league: &str) -> String {
 }
 
 fn worker(inbox: &Receiver<Job>, out: &Sender<Reply>, wake: &(dyn Fn() + Send + Sync)) {
-    let http = Client::new();
+    let http = Client::shared();
     let mut site = Trade::default();
     for job in inbox {
         let replies = match (&http, job) {

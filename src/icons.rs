@@ -4,17 +4,29 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 // The system library has a constant with the same name.
 use std::result::Result::Ok;
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Graphics::GdiPlus::*;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CreateStreamOnHGlobal(
+        hglobal: *mut c_void,
+        fdeleteonrelease: i32,
+        ppstm: *mut *mut c_void,
+    ) -> i32;
+}
 
 use crate::http::Client;
 use crate::store;
@@ -108,7 +120,7 @@ fn gdi() -> bool {
 }
 
 fn worker(inbox: &Receiver<Job>, done: &dyn Fn(Loaded)) {
-    let mut http = None;
+    let mut http: Option<Arc<Client>> = None;
     for j in inbox {
         let image = gdi().then(|| load(&mut http, &j)).flatten();
         done(Loaded {
@@ -119,7 +131,7 @@ fn worker(inbox: &Receiver<Job>, done: &dyn Fn(Loaded)) {
     }
 }
 
-fn load(http: &mut Option<Client>, j: &Job) -> Option<ColorImage> {
+fn load(http: &mut Option<Arc<Client>>, j: &Job) -> Option<ColorImage> {
     // Comes from the network: must not leave its place.
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     if j.id.is_empty() || !j.id.chars().all(plain) {
@@ -131,14 +143,15 @@ fn load(http: &mut Option<Client>, j: &Job) -> Option<ColorImage> {
         return Some(i);
     }
     if http.is_none() {
-        *http = Client::new().ok();
+        *http = Client::shared().ok();
     }
-    let body = png(http.as_ref()?, &j.path).ok()??;
-    fs::create_dir_all(&dir).ok()?;
-    let tmp = file.with_extension("tmp");
-    fs::write(&tmp, &body).ok()?;
-    fs::rename(&tmp, &file).ok()?;
-    decode(&file, j.px)
+    let body = png(http.as_deref()?, &j.path).ok()??;
+    if fs::create_dir_all(&dir).is_ok() {
+        let tmp = file.with_extension("tmp");
+        let _ = fs::write(&tmp, &body).and_then(|()| fs::rename(&tmp, &file));
+    }
+    let (w, h, all) = open_bytes(&body)?;
+    Some(shrink(w, h, &all, j.px))
 }
 
 /// `Ok(None)` if the site has something else there, `Err` if it is out of
@@ -159,20 +172,57 @@ fn png(http: &Client, path: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A picture in its own size: `(width, height, 0xAARRGGBB premultiplied)`.
+/// Decodes PNG bytes directly in memory via `CreateStreamOnHGlobal` + GDI+,
+/// avoiding hundreds of temporary disk writes and antivirus scans.
 pub fn fetch(http: &Client, path: &str) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
     let Some(body) = png(http, path)? else {
         return Ok(None);
     };
-    let tmp = store::cache().join("picture.tmp");
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    let got = gdi().then(|| open(&tmp)).flatten();
-    let _ = fs::remove_file(&tmp);
-    Ok(got)
+    Ok(gdi().then(|| open_bytes(&body)).flatten())
 }
 
 fn decode(file: &Path, px: usize) -> Option<ColorImage> {
     let (w, h, all) = open(file)?;
     Some(shrink(w, h, &all, px))
+}
+
+/// Decodes a PNG buffer in memory using Windows GDI+ (`IStream`).
+fn open_bytes(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    if data.is_empty() || data.len() > MAX_BYTES {
+        return None;
+    }
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return None;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+        GlobalUnlock(hmem);
+        let mut stream: *mut c_void = null_mut();
+        // `fDeleteOnRelease = 1` transfers ownership of `hmem` to the IStream.
+        if CreateStreamOnHGlobal(hmem, 1, &raw mut stream) != 0 || stream.is_null() {
+            GlobalFree(hmem);
+            return None;
+        }
+        let mut bmp = null_mut();
+        let status = GdipCreateBitmapFromStream(stream, &mut bmp);
+        let image = (status == 0 && !bmp.is_null())
+            .then(|| pixels(bmp))
+            .flatten();
+        if !bmp.is_null() {
+            GdipDisposeImage(bmp.cast());
+        }
+        let vt = *(stream as *const *const *const c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vt.add(2));
+        release(stream);
+        image
+    }
 }
 
 /// Reads a PNG with the decoder Windows already has.

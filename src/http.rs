@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -56,10 +57,28 @@ pub struct Client {
     session: Handle,
 }
 
-// WinHTTP session handles may be used from any thread.
+// WinHTTP session handles are documented as thread-safe for concurrent
+// `WinHttpConnect` calls from multiple worker threads.
 unsafe impl Send for Client {}
+unsafe impl Sync for Client {}
 
 impl Client {
+    /// Process-wide shared WinHTTP session so worker threads reuse TLS sessions
+    /// and system proxy discovery instead of re-running WPAD on every thread.
+    pub fn shared() -> Result<Arc<Self>, String> {
+        static SHARED: Mutex<Option<Arc<Client>>> = Mutex::new(None);
+        if let Ok(guard) = SHARED.lock()
+            && let Some(c) = guard.as_ref()
+        {
+            return Ok(Arc::clone(c));
+        }
+        let client = Arc::new(Self::new()?);
+        if let Ok(mut guard) = SHARED.lock() {
+            *guard = Some(Arc::clone(&client));
+        }
+        Ok(client)
+    }
+
     pub fn new() -> Result<Self, String> {
         unsafe {
             let session = Handle::new(WinHttpOpen(

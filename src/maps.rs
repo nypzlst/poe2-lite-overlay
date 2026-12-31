@@ -247,12 +247,29 @@ pub fn translate(list: &mut [Danger], lang: Lang) {
 }
 
 pub(crate) fn masked(t: &str) -> String {
+    let clean = text::without_ranges(t);
     let mut out = String::new();
-    for c in text::without_ranges(t).chars() {
-        if !c.is_ascii_digit() {
+    let mut chars = clean.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            if !out.ends_with('#') {
+                out.push('#');
+            }
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+            if chars.peek() == Some(&'.') {
+                let mut look = chars.clone();
+                look.next();
+                if look.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                    while chars.peek().is_some_and(char::is_ascii_digit) {
+                        chars.next();
+                    }
+                }
+            }
+        } else {
             out.push(c);
-        } else if !out.ends_with('#') {
-            out.push('#');
         }
     }
     out
@@ -464,6 +481,10 @@ mod tests {
         assert_eq!(
             masked("Монстры наносят 19(15-19)% от их урона"),
             "Монстры наносят #% от их урона"
+        );
+        assert_eq!(
+            masked("Players have 1.5% reduced Recovery Rate."),
+            "Players have #% reduced Recovery Rate."
         );
         let mut list = vec![];
         let d = known(Lang::Ru).next().unwrap();

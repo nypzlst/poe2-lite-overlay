@@ -1550,8 +1550,11 @@ fn tab_name(ui: &mut Ui, t: &Counted) {
     let Some(l) = &t.label else {
         return plain(ui);
     };
-    let key = egui::Id::new(("tab name", t.id, t.time));
-    let known = ui.data(|d| d.get_temp::<TextureHandle>(key));
+    let key = egui::Id::new(("tab name", t.id));
+    let known = ui
+        .data(|d| d.get_temp::<(u64, TextureHandle)>(key))
+        .filter(|(saved_time, _)| *saved_time == t.time)
+        .map(|(_, tex)| tex);
     let texture = known.or_else(|| {
         let px: Vec<Color32> = l
             .colors()
@@ -1562,10 +1565,10 @@ fn tab_name(ui: &mut Ui, t: &Counted) {
             return None;
         }
         let image = ColorImage::new([l.w, px.len() / l.w], px);
-        let new = ui
-            .ctx()
-            .load_texture("tab name", image, TextureOptions::LINEAR);
-        ui.data_mut(|d| d.insert_temp(key, new.clone()));
+        let new =
+            ui.ctx()
+                .load_texture(format!("tab-name-{}", t.id), image, TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(key, (t.time, new.clone())));
         Some(new)
     });
     let Some(x) = texture else {
@@ -1675,12 +1678,19 @@ fn piles(ui: &mut Ui, app: &mut App, t: &mut Counted) -> bool {
     ui.data_mut(|d| d.insert_temp(id, order.clone()));
     for i in order {
         let p = &mut t.piles[i];
+        let dirty_id = ui.id().with(("pile_dirty", t.id, i));
         ui.horizontal(|ui| {
             let w = number(&mut p.count).speed(0.1).range(0..=9_999_999);
             let r = ui.add_sized(vec2(56.0, 22.0), w);
-            changed |= r.changed();
-            // Learn only from a finished edit, not from every keystroke.
-            if r.lost_focus() || r.drag_stopped() {
+            if r.changed() {
+                changed = true;
+                ui.data_mut(|d| d.insert_temp(dirty_id, true));
+            }
+            // Learn only after an actual edit finishes, never on bare focus loss.
+            if (r.lost_focus() || r.drag_stopped())
+                && ui.data(|d| d.get_temp::<bool>(dirty_id).unwrap_or(false))
+            {
+                ui.data_mut(|d| d.insert_temp(dirty_id, false));
                 fixed = Some((i, p.count));
             }
             if p.check {

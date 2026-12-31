@@ -145,15 +145,31 @@ fn replace(exe: &Path, data: &[u8], works: impl Fn(&Path) -> bool) -> Result<(),
         return Err("новая версия не запускается на этом компьютере".into());
     }
     let old = aside(exe);
-    let swapped = fs::rename(exe, &old).and_then(|()| {
-        fs::rename(&new, exe).inspect_err(|_| {
-            let _ = fs::rename(&old, exe);
+    let swapped = rename_exe(exe, &old).and_then(|()| {
+        rename_exe(&new, exe).inspect_err(|_| {
+            let _ = rename_exe(&old, exe);
         })
     });
     swapped.map_err(|e| {
         let _ = fs::remove_file(&new);
         fail(e)
     })
+}
+
+fn rename_exe(from: &Path, to: &Path) -> std::io::Result<()> {
+    for ms in [0u64, 80, 150, 250, 400, 600] {
+        if ms > 0 {
+            sleep(Duration::from_millis(ms));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// Runs the downloaded program for a moment to see that it can start at all.

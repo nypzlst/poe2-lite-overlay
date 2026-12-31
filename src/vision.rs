@@ -161,8 +161,17 @@ impl Strip {
                 let mut sum = 0.0;
                 for sy in (y - half).floor() as i32..(y + half).ceil() as i32 {
                     for sx in (x - half).floor() as i32..(x + half).ceil() as i32 {
-                        // The weakest channel: high only for white and grey.
-                        let white = p.at(sx, sy).into_iter().min().unwrap_or(0);
+                        // White/grey text stays bright on all channels, while
+                        // Windows Night Light shifts white warm (lower blue).
+                        let [r, g, b] = p.at(sx, sy);
+                        let white = if b >= 55
+                            && u16::from(b) * 2 >= u16::from(r)
+                            && u16::from(g) * 5 >= u16::from(r) * 4
+                        {
+                            r.min(g)
+                        } else {
+                            r.min(g).min(b)
+                        };
                         sum += part(sx, x) * part(sy, y) * f32::from(white);
                     }
                 }
@@ -182,6 +191,7 @@ impl Strip {
 }
 
 /// A glyph ready to be compared: its strokes and their dark outline.
+#[derive(Clone)]
 struct Known {
     glyph: Glyph,
     /// Place in half pixels and what is expected there.
@@ -242,6 +252,7 @@ struct Hit {
     w: usize,
 }
 
+#[derive(Clone)]
 pub struct Reader {
     known: Vec<Known>,
     learned: usize,
@@ -384,14 +395,54 @@ impl Reader {
 /// How far the tab may sit from where it is expected.
 const SLACK: i32 = 6;
 
+/// Summed-area table of `r + g + b` for O(1) box brightness queries in `locate()`.
+struct Integral {
+    w: usize,
+    h: usize,
+    sat: Vec<u64>,
+}
+
+impl Integral {
+    fn of(p: &Picture) -> Self {
+        let (w, h) = (p.width, p.height);
+        let stride = w + 1;
+        let mut sat = vec![0u64; stride * (h + 1)];
+        for y in 0..h {
+            let mut row = 0u64;
+            let src = &p.pixels[y * w..(y + 1) * w];
+            let prev_off = y * stride;
+            let cur_off = (y + 1) * stride;
+            for (x, &px) in src.iter().enumerate() {
+                let [_, r, g, b] = px.to_be_bytes();
+                row += u64::from(r) + u64::from(g) + u64::from(b);
+                sat[cur_off + x + 1] = sat[prev_off + x + 1] + row;
+            }
+        }
+        Self { w, h, sat }
+    }
+
+    fn box_sum(&self, x0: i32, y0: i32, bw: i32, bh: i32) -> i32 {
+        let x1 = (x0 + bw).clamp(0, self.w as i32) as usize;
+        let y1 = (y0 + bh).clamp(0, self.h as i32) as usize;
+        let x0 = x0.clamp(0, self.w as i32) as usize;
+        let y0 = y0.clamp(0, self.h as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return 0;
+        }
+        let s = self.w + 1;
+        let sum = self.sat[y1 * s + x1] + self.sat[y0 * s + x0]
+            - self.sat[y1 * s + x0]
+            - self.sat[y0 * s + x1];
+        sum as i32
+    }
+}
+
 /// Brightness of a slot's four frame lines above the dark area inside it.
-fn frame(p: &Picture, k: f32, x: i32, y: i32) -> [i32; 4] {
+fn frame(sat: &Integral, k: f32, x: i32, y: i32) -> [i32; 4] {
     let light = |x: i32, y: i32, w: i32, h: i32| {
         let at = |v: i32| (v as f32 * k).round() as i32;
-        let (w, h) = (at(w).max(1), at(h).max(1));
-        let all = (0..h).flat_map(|j| (0..w).map(move |i| (at(x) + i, at(y) + j)));
-        let sum: i32 = all.flat_map(|(x, y)| p.at(x, y)).map(i32::from).sum();
-        sum / (w * h)
+        let (bw, bh) = (at(w).max(1), at(h).max(1));
+        sat.box_sum(at(x), at(y), bw, bh) / (bw * bh)
     };
     let inside = light(x - 26, y - 25, 3, 3);
     [
@@ -407,11 +458,12 @@ fn frame(p: &Picture, k: f32, x: i32, y: i32) -> [i32; 4] {
 /// expected place, or `None` if this is some other screen. `down` is how much
 /// lower than usual the whole tab hangs.
 pub fn locate(p: &Picture, down: i32) -> Option<(i32, i32)> {
+    let sat = Integral::of(p);
     let k = p.height as f32 / BASE;
     let score = |dx: i32, dy: i32| -> i32 {
         let lines = SLOTS
             .iter()
-            .flat_map(|&(x, y, _)| frame(p, k, x + dx, y + dy));
+            .flat_map(|&(x, y, _)| frame(&sat, k, x + dx, y + dy));
         lines.map(|v| v.clamp(-150, 150)).sum()
     };
     let (dx, dy) = (-SLACK..=SLACK)
@@ -420,7 +472,7 @@ pub fn locate(p: &Picture, down: i32) -> Option<(i32, i32)> {
     let framed = SLOTS
         .iter()
         .filter(|&&(x, y, _)| {
-            let lines = frame(p, k, x + dx, y + dy);
+            let lines = frame(&sat, k, x + dx, y + dy);
             lines.iter().filter(|v| **v > 20).count() >= 3
         })
         .count();

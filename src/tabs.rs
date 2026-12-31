@@ -86,7 +86,8 @@ fn light(c: [u8; 3]) -> i32 {
 
 fn navy([r, g, b]: [u8; 3]) -> bool {
     let rg = r.max(g);
-    (18..=60).contains(&b) && rg <= 22 && b >= rg + 8
+    // Tolerates warm Windows Night Light shifts where blue drops slightly.
+    (12..=65).contains(&b) && rg <= 24 && b >= rg + 5
 }
 
 impl Label {
@@ -136,21 +137,48 @@ impl Label {
             .collect()
     }
 
-    /// The same name, give or take a few pixels of border or height jitter.
+    /// The same name, give or take a few pixels of border, height jitter, or a
+    /// resolution change (e.g. 1080p ↔ 1440p).
     pub fn same(&self, o: &Self) -> bool {
         let (a, b) = (self.ink(), o.ink());
-        let dw = self.w.abs_diff(o.w);
-        let dh = a.len().abs_diff(b.len());
-        if a.is_empty() || b.is_empty() || dh > 2 || dw > 6 {
+        let (ah, bh) = (a.len(), b.len());
+        if ah == 0 || bh == 0 {
             return false;
         }
+        let dw = self.w.abs_diff(o.w);
+        let dh = ah.abs_diff(bh);
+        let (a, b, w, h, rx, ry) = if dh <= 2 && dw <= 6 {
+            (
+                a,
+                b,
+                self.w.max(o.w) as i32,
+                ah.max(bh) as i32,
+                (dw as i32).max(3),
+                (dh as i32).max(1),
+            )
+        } else {
+            let ar_a = self.w as f32 / ah as f32;
+            let ar_b = o.w as f32 / bh as f32;
+            if (ar_a / ar_b - 1.0).abs() > 0.18 {
+                return false;
+            }
+            let tw = self.w.min(o.w);
+            let th = ah.min(bh);
+            (
+                resample_ink(&a, tw, th),
+                resample_ink(&b, tw, th),
+                tw as i32,
+                th as i32,
+                3,
+                1,
+            )
+        };
         let at = |v: &[Vec<f32>], x: i32, y: i32| {
             let row = usize::try_from(y).ok().and_then(|y| v.get(y));
             row.and_then(|r| r.get(usize::try_from(x).ok()?))
                 .copied()
                 .unwrap_or(0.0)
         };
-        let (w, h) = (self.w.max(o.w) as i32, a.len().max(b.len()) as i32);
         let near = |dx: i32, dy: i32| {
             let (mut ab, mut aa, mut bb) = (0.0, 1.0, 1.0);
             for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
@@ -161,10 +189,38 @@ impl Label {
             }
             ab / (aa * bb).sqrt()
         };
-        let rx = (dw as i32).max(3);
-        let ry = (dh as i32).max(1);
-        (-rx..=rx).any(|dx| (-ry..=ry).any(|dy| near(dx, dy) > 0.9))
+        (-rx..=rx).any(|dx| (-ry..=ry).any(|dy| near(dx, dy) > 0.88))
     }
+}
+
+fn resample_ink(src: &[Vec<f32>], tw: usize, th: usize) -> Vec<Vec<f32>> {
+    let sh = src.len();
+    let sw = src.first().map_or(0, Vec::len);
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return vec![];
+    }
+    if sw == tw && sh == th {
+        return src.to_vec();
+    }
+    (0..th)
+        .map(|y| {
+            let sy = (y as f32 + 0.5) * sh as f32 / th as f32 - 0.5;
+            let y0 = (sy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+            (0..tw)
+                .map(|x| {
+                    let sx = (x as f32 + 0.5) * sw as f32 / tw as f32 - 0.5;
+                    let x0 = (sx.floor() as isize).clamp(0, sw as isize - 1) as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                    let top = src[y0][x0] * (1.0 - fx) + src[y0][x1] * fx;
+                    let bot = src[y1][x0] * (1.0 - fx) + src[y1][x1] * fx;
+                    top * (1.0 - fy) + bot * fy
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Tabs inside an open folder hang lower, under a second row of names.
@@ -190,8 +246,9 @@ fn lines(p: &Picture, k: f32) -> Vec<i32> {
         (y - 3..=y + 3).find(|&y| {
             let (mid, off, len) = line_strip(p, k, y);
             let below = line_strip(p, k, y + (4.0 * k).round() as i32).0;
-            // Allow up to a quarter of the line to be covered by a tooltip or cursor.
-            off * 4 < len && mid >= 45 && below * 2 < mid
+            // Allow up to a quarter of the line to be covered by a tooltip or cursor,
+            // and tolerate dark/black stash tabs down to brightness 24.
+            off * 4 < len && mid >= 24 && below * 2 < mid
         })
     };
     [LINE + FOLDER, LINE].into_iter().filter_map(near).collect()
@@ -226,7 +283,7 @@ fn label(p: &Picture, k: f32, line: i32) -> Option<Label> {
     let at = |v: f32| (v * k).round() as i32;
     let base = line_rgb(p, k, line);
     let bright = light(base);
-    if bright < 45 {
+    if bright < 24 {
         return None;
     }
     let y = line - at(2.5).max(1);

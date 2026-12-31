@@ -141,12 +141,18 @@ impl Diary {
             if let Some(p) = known {
                 let time = p.time.max(r.time);
                 let deaths = p.deaths.max(r.deaths);
-                if time != p.time || (p.now, p.deaths) != (r.now, deaths) || p.name != r.name {
+                let meaningful = (p.now, p.deaths) != (r.now, deaths) || p.name != r.name;
+                if meaningful || time != p.time {
                     p.time = time;
                     p.now = r.now;
                     p.deaths = deaths;
                     p.name = r.name;
-                    changed = true;
+                    // While a map is still running, elapsed time ticks alone
+                    // do not alter verdicts and must not flush `maps.json`
+                    // every 5 seconds.
+                    if meaningful || !p.now {
+                        changed = true;
+                    }
                 }
                 continue;
             }
