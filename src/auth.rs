@@ -18,7 +18,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -132,6 +132,11 @@ fn split_url(url: &str) -> Option<(&str, &str)> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    // Backslashes in the authority can be reinterpreted as path separators by
+    // browsers (e.g. `https://evil.com\@pathofexile.com/`).
+    if authority.contains('\\') {
+        return None;
+    }
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, h)| h)
@@ -303,14 +308,29 @@ fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn persist_allowed(cache: &Path, dir: &Path) -> bool {
-    cache != dir
+fn path_is_inside(child: &Path, parent: &Path) -> bool {
+    let c: Vec<String> = child
+        .components()
+        .map(|x| x.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let p: Vec<String> = parent
+        .components()
+        .map(|x| x.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    !p.is_empty() && c.len() >= p.len() && c[..p.len()] == p[..]
 }
 
-/// True when `store::cache()` is separate from `store::dir()` (Documents/OneDrive),
-/// or during tests where both point to the isolated temp test directory.
+fn persist_allowed(cache: &Path, documents: Option<&Path>) -> bool {
+    match documents {
+        Some(docs) => !path_is_inside(cache, docs),
+        None => true,
+    }
+}
+
+/// True when `store::cache()` is outside the user's Documents folder
+/// (avoiding OneDrive/cloud sync), or during tests in an isolated temp dir.
 pub fn can_persist() -> bool {
-    cfg!(test) || persist_allowed(store::cache(), store::dir())
+    cfg!(test) || persist_allowed(store::cache(), crate::win::documents().as_deref())
 }
 
 fn auth_path() -> PathBuf {
@@ -609,6 +629,7 @@ fn wide_os(s: &OsStr) -> Vec<u16> {
 
 // ---------------------------------------------------------------- runtime loader
 
+#[derive(Clone, Copy)]
 struct WebViewLoader {
     create_env: unsafe extern "system" fn(bool, i32, *const u16, *mut c_void, *mut c_void) -> i32,
 }
@@ -618,15 +639,21 @@ unsafe impl Send for WebViewLoader {}
 unsafe impl Sync for WebViewLoader {}
 
 impl WebViewLoader {
-    fn load() -> Result<&'static Self, LoginError> {
-        static LOADER: OnceLock<Result<WebViewLoader, LoginError>> = OnceLock::new();
-        LOADER
-            .get_or_init(discover_loader)
-            .as_ref()
-            .map_err(Clone::clone)
+    fn load() -> Result<Self, LoginError> {
+        static LOADER: Mutex<Option<WebViewLoader>> = Mutex::new(None);
+        if let Ok(guard) = LOADER.lock()
+            && let Some(loader) = *guard
+        {
+            return Ok(loader);
+        }
+        let loader = discover_loader()?;
+        if let Ok(mut guard) = LOADER.lock() {
+            *guard = Some(loader);
+        }
+        Ok(loader)
     }
 
-    unsafe fn create_environment(&self, user_data_folder: &[u16], handler: *mut c_void) -> i32 {
+    unsafe fn create_environment(self, user_data_folder: &[u16], handler: *mut c_void) -> i32 {
         unsafe { (self.create_env)(true, 0, user_data_folder.as_ptr(), null_mut(), handler) }
     }
 }
@@ -987,7 +1014,9 @@ fn update_window_title(hwnd: HWND, url: &str) {
 
 fn check_login_progress(state: &Rc<RefCell<LoginState>>) {
     let (hwnd, webview) = {
-        let mut s = state.borrow_mut();
+        let Ok(mut s) = state.try_borrow_mut() else {
+            return;
+        };
         if s.closing || s.checking || s.webview.is_null() || s.cookie_manager.is_null() {
             return;
         }
@@ -996,15 +1025,23 @@ fn check_login_progress(state: &Rc<RefCell<LoginState>>) {
     };
 
     let Some(url) = current_source(webview) else {
-        state.borrow_mut().checking = false;
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.checking = false;
+        }
         return;
     };
     update_window_title(hwnd, &url);
 
     if is_auth_or_challenge_path(&url) {
-        state.borrow_mut().checking = false;
+        if let Ok(mut s) = state.try_borrow_mut() {
+            s.checking = false;
+        }
         return;
     }
+
+    let cookie_uri = split_url(&url)
+        .map(|(host, _)| format!("https://{host}/"))
+        .unwrap_or_else(|| "https://www.pathofexile.com/".into());
 
     // Never trust the URL alone: pathofexile.com sets a guest POESESSID on
     // initial visits and Cloudflare may serve challenges at any path. Confirm
@@ -1037,15 +1074,17 @@ fn check_login_progress(state: &Rc<RefCell<LoginState>>) {
             };
             if logged_in {
                 let cm = {
-                    let s = st.borrow();
+                    let Ok(s) = st.try_borrow() else {
+                        return S_OK;
+                    };
                     if s.closing || s.cookie_manager.is_null() {
                         return S_OK;
                     }
                     s.cookie_manager
                 };
-                fetch_session_cookie(&st, cm);
-            } else {
-                st.borrow_mut().checking = false;
+                fetch_session_cookie(&st, cm, &cookie_uri);
+            } else if let Ok(mut s) = st.try_borrow_mut() {
+                s.checking = false;
             }
             S_OK
         });
@@ -1057,12 +1096,18 @@ fn check_login_progress(state: &Rc<RefCell<LoginState>>) {
         com_release(handler);
         hr
     };
-    if hr < 0 {
-        state.borrow_mut().checking = false;
+    if hr < 0
+        && let Ok(mut s) = state.try_borrow_mut()
+    {
+        s.checking = false;
     }
 }
 
-fn fetch_session_cookie(state: &Rc<RefCell<LoginState>>, cookie_manager: *mut c_void) {
+fn fetch_session_cookie(
+    state: &Rc<RefCell<LoginState>>,
+    cookie_manager: *mut c_void,
+    cookie_uri: &str,
+) {
     let st = Rc::clone(state);
     let handler =
         ComHandler::<i32, *mut c_void>::create(IID_GET_COOKIES_COMPLETED, move |hr, list| {
@@ -1071,7 +1116,9 @@ fn fetch_session_cookie(state: &Rc<RefCell<LoginState>>, cookie_manager: *mut c_
             } else {
                 None
             };
-            let mut s = st.borrow_mut();
+            let Ok(mut s) = st.try_borrow_mut() else {
+                return S_OK;
+            };
             s.checking = false;
             if let Some(raw) = found
                 && let Some(token) = Token::new(raw)
@@ -1087,9 +1134,7 @@ fn fetch_session_cookie(state: &Rc<RefCell<LoginState>>, cookie_manager: *mut c_
             }
             S_OK
         });
-    // Empty URI asks WebView2 for all cookies in this isolated login profile so
-    // `POESESSID` is found whether the user signed in on `ru.` or `www.`.
-    let uri = wide("");
+    let uri = wide(cookie_uri);
     let hr = unsafe {
         let f: unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> i32 =
             transmute(vtable(cookie_manager, CM_GET_COOKIES));
@@ -1097,8 +1142,10 @@ fn fetch_session_cookie(state: &Rc<RefCell<LoginState>>, cookie_manager: *mut c_
         com_release(handler);
         hr
     };
-    if hr < 0 {
-        state.borrow_mut().checking = false;
+    if hr < 0
+        && let Ok(mut s) = state.try_borrow_mut()
+    {
+        s.checking = false;
     }
 }
 
@@ -1319,7 +1366,7 @@ pub fn login(lang: Lang) -> Result<Token, LoginError> {
 }
 
 fn run_login_loop(
-    loader: &WebViewLoader,
+    loader: WebViewLoader,
     profile_dir: &Path,
     start_url: String,
 ) -> Result<Token, LoginError> {
@@ -1351,17 +1398,20 @@ fn run_login_loop(
     let st_env = Rc::clone(&state);
     let env_handler = ComHandler::<i32, *mut c_void>::create(IID_ENV_COMPLETED, move |hr, env| {
         if hr < 0 || env.is_null() {
-            let mut s = st_env.borrow_mut();
-            s.result = Some(Err(LoginError::Failed(format!(
-                "WebView2 не запустился (0x{hr:08X})"
-            ))));
-            let hwnd = s.hwnd;
-            drop(s);
-            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            if let Ok(mut s) = st_env.try_borrow_mut() {
+                s.result = Some(Err(LoginError::Failed(format!(
+                    "WebView2 не запустился (0x{hr:08X})"
+                ))));
+                let hwnd = s.hwnd;
+                drop(s);
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            }
             return S_OK;
         }
         let hwnd = {
-            let mut s = st_env.borrow_mut();
+            let Ok(mut s) = st_env.try_borrow_mut() else {
+                return S_OK;
+            };
             if s.closing {
                 return S_OK;
             }
@@ -1374,17 +1424,19 @@ fn run_login_loop(
         let ctrl_handler =
             ComHandler::<i32, *mut c_void>::create(IID_CTRL_COMPLETED, move |hr, ctrl| {
                 if hr < 0 || ctrl.is_null() {
-                    let mut s = st_ctrl.borrow_mut();
-                    s.result = Some(Err(LoginError::Failed(format!(
-                        "Не удалось создать окно браузера (0x{hr:08X})"
-                    ))));
-                    let hwnd = s.hwnd;
-                    drop(s);
-                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                    if let Ok(mut s) = st_ctrl.try_borrow_mut() {
+                        s.result = Some(Err(LoginError::Failed(format!(
+                            "Не удалось создать окно браузера (0x{hr:08X})"
+                        ))));
+                        let hwnd = s.hwnd;
+                        drop(s);
+                        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                    }
                     return S_OK;
                 }
-                if let Err(e) = attach_controller(&st_ctrl, ctrl) {
-                    let mut s = st_ctrl.borrow_mut();
+                if let Err(e) = attach_controller(&st_ctrl, ctrl)
+                    && let Ok(mut s) = st_ctrl.try_borrow_mut()
+                {
                     s.result = Some(Err(e));
                     let hwnd = s.hwnd;
                     drop(s);
@@ -1401,11 +1453,11 @@ fn run_login_loop(
             hr
         };
         if hr < 0 {
-            let mut s = st_env.borrow_mut();
-            s.result = Some(Err(LoginError::Failed(format!(
-                "CreateCoreWebView2Controller: 0x{hr:08X}"
-            ))));
-            drop(s);
+            if let Ok(mut s) = st_env.try_borrow_mut() {
+                s.result = Some(Err(LoginError::Failed(format!(
+                    "CreateCoreWebView2Controller: 0x{hr:08X}"
+                ))));
+            }
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
         S_OK
@@ -1432,7 +1484,7 @@ fn run_login_loop(
         }
     }
 
-    OPEN_WINDOW.store(0, Ordering::Release);
+    let _ = OPEN_WINDOW.compare_exchange(hwnd as isize, 0, Ordering::AcqRel, Ordering::Acquire);
     let handles = state.borrow_mut().take_handles();
     handles.close_and_release();
     state
@@ -1532,8 +1584,9 @@ fn attach_controller(state: &Rc<RefCell<LoginState>>, ctrl: *mut c_void) -> Resu
             }
             let uri = unsafe { take_cotask_string(uri_ptr) };
             if is_allowed_login_url(&uri) {
-                let hwnd = st_start.borrow().hwnd;
-                update_window_title(hwnd, &uri);
+                if let Ok(s) = st_start.try_borrow() {
+                    update_window_title(s.hwnd, &uri);
+                }
             } else {
                 unsafe {
                     let put_cancel: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
@@ -1574,7 +1627,7 @@ fn attach_controller(state: &Rc<RefCell<LoginState>>, ctrl: *mut c_void) -> Resu
             }
             let uri = unsafe { take_cotask_string(uri_ptr) };
             if is_allowed_login_url(&uri) {
-                let wv = st_popup.borrow().webview;
+                let wv = st_popup.try_borrow().map_or(null_mut(), |s| s.webview);
                 if !wv.is_null() {
                     unsafe {
                         let nav: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
@@ -1654,11 +1707,20 @@ mod tests {
 
         assert!(persist_allowed(
             Path::new("C:\\Users\\a\\AppData\\Local\\poe2-lite-overlay"),
-            Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay")
+            Some(Path::new("C:\\Users\\a\\Documents"))
         ));
         assert!(!persist_allowed(
             Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay"),
-            Path::new("C:\\Users\\a\\Documents\\poe2-lite-overlay")
+            Some(Path::new("C:\\Users\\a\\Documents"))
+        ));
+        // Case-insensitive match and sibling-prefix non-collision on Windows.
+        assert!(!persist_allowed(
+            Path::new("c:\\users\\a\\documents\\poe2-lite-overlay"),
+            Some(Path::new("C:\\Users\\a\\Documents"))
+        ));
+        assert!(persist_allowed(
+            Path::new("C:\\Users\\a\\Documents2\\poe2-lite-overlay"),
+            Some(Path::new("C:\\Users\\a\\Documents"))
         ));
     }
 
@@ -1679,6 +1741,9 @@ mod tests {
         assert!(!is_allowed_login_url("http://ru.pathofexile.com/login"));
         assert!(!is_allowed_login_url("https://evil.example.com/login"));
         assert!(!is_allowed_login_url("https://evilpathofexile.com/login"));
+        assert!(!is_allowed_login_url(
+            "https://evil.com\\@pathofexile.com/login"
+        ));
         assert!(!is_allowed_login_url("file:///C:/Windows/win.ini"));
         assert!(!is_allowed_login_url("javascript:alert(1)"));
     }
@@ -1849,7 +1914,7 @@ mod tests {
                                         S_OK
                                     },
                                 );
-                                let uri = wide("");
+                                let uri = wide("https://www.pathofexile.com/");
                                 unsafe {
                                     let get_ck: unsafe extern "system" fn(
                                         *mut c_void,

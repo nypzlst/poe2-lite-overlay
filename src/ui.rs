@@ -384,6 +384,7 @@ fn header(ui: &mut Ui, app: &mut App) {
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 app.tab = t;
                 app.note = None;
+                app.rebinding = None;
                 if matches!(t, Tab::Stash | Tab::Session | Tab::Rates) {
                     app.want_rates();
                 }
@@ -706,7 +707,13 @@ fn verdict(ui: &mut Ui, app: &App, c: &Check) -> Option<&'static str> {
         _ => None,
     };
     let a = c.advice.as_ref();
-    let answer = a.map_or(Answer::Silent, |a| a.answer);
+    let answer = a.map(|a| a.answer).unwrap_or_else(|| {
+        if app.wardrobe.is_worn(&c.item) {
+            Answer::On
+        } else {
+            Answer::Silent
+        }
+    });
     let (title, color) = match (answer, price) {
         _ if c.item.unidentified => ("Сначала опознай".into(), GOLD),
         (Answer::Wear, _) => ("Надеть".into(), GOOD),
@@ -2684,13 +2691,12 @@ fn session(ui: &mut Ui, app: &mut App) {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs(10));
     let stats = app.session.stats();
-    let finished_maps = stats.as_ref().map_or(0, Stats::finished);
     scroll()
         .id_salt("session")
         .max_height(ui.available_height())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            income(ui, app, finished_maps);
+            income(ui, app);
             expenses_box(ui, app);
             ui.add_space(4.0);
             match &stats {
@@ -2796,7 +2802,7 @@ fn past_session(ui: &mut Ui, app: &App, p: &Past) {
     }
 }
 
-fn income(ui: &mut Ui, app: &App, finished_maps: usize) {
+fn income(ui: &mut Ui, app: &App) {
     let key = app.cfg.snapshot.label();
     let Some(i) = app.session.income(&app.stash.tabs, &app.rates) else {
         section(ui, "Доход", None);
@@ -2822,7 +2828,7 @@ fn income(ui: &mut Ui, app: &App, finished_maps: usize) {
             let h = signed(h, &app.rates, total_unit(h, app));
             ui.label(strong(format!("{h} в час"), 14.0));
         }
-        if let Some(m) = i.per_map(finished_maps) {
+        if let Some(m) = i.per_map() {
             let m = signed(m, &app.rates, total_unit(m, app));
             ui.label(
                 RichText::new(format!("· {m} за карту"))
@@ -2889,82 +2895,90 @@ fn changes(ui: &mut Ui, app: &App, i: &Income) {
 }
 
 fn expenses_box(ui: &mut Ui, app: &mut App) {
+    let active_count = app.session.active_expenses().len();
     let total = app.session.expenses_exalted(&app.rates);
     let label = if total > 0.0 {
         format!(
             "Затраты за сессию (-{})",
             money(total, &app.rates, total_unit(total, app))
         )
+    } else if active_count > 0 {
+        format!("Затраты за сессию ({active_count})")
     } else {
         "Учесть затраты (проходки, плитки…)".into()
     };
-    ui.collapsing(small(label), |ui| {
-        let mut add = false;
-        ui.horizontal(|ui| {
-            let w = number(&mut app.expense_amount)
-                .speed(0.5)
-                .range(0.0..=100_000.0)
-                .max_decimals(1);
-            ui.add_sized(vec2(54.0, 22.0), w);
-            for (id, name) in [("chaos", "хаос."), ("divine", "бож."), ("exalted", "возв.")]
-            {
-                if ui
-                    .selectable_label(app.expense_currency == id, RichText::new(name).size(12.0))
-                    .clicked()
+    egui::CollapsingHeader::new(small(label))
+        .id_salt("expenses")
+        .show(ui, |ui| {
+            let mut add = false;
+            ui.horizontal(|ui| {
+                let w = number(&mut app.expense_amount)
+                    .speed(0.5)
+                    .range(0.0..=100_000.0)
+                    .max_decimals(1);
+                ui.add_sized(vec2(54.0, 22.0), w);
+                for (id, name) in [("chaos", "хаос."), ("divine", "бож."), ("exalted", "возв.")]
                 {
-                    app.expense_currency = id;
+                    if ui
+                        .selectable_label(
+                            app.expense_currency == id,
+                            RichText::new(name).size(12.0),
+                        )
+                        .clicked()
+                    {
+                        app.expense_currency = id;
+                    }
                 }
-            }
-        });
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut app.expense_note)
-                    .hint_text(RichText::new("За что (необязательно)").color(DIM))
-                    .desired_width(220.0),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui
-                .add_enabled(app.expense_amount > 0.0, egui::Button::new("Добавить"))
-                .clicked()
-                || enter)
-                && app.expense_amount > 0.0
-            {
-                add = true;
-            }
-        });
-        if add {
-            app.add_expense();
-        }
-        let mut remove = None;
-        for (idx, e) in app.session.expenses.iter().enumerate() {
-            row(ui, 20.0, rtl(), |ui| {
-                if ui
-                    .add(egui::Button::new("×").frame(false))
-                    .on_hover_text("Убрать")
-                    .clicked()
-                {
-                    remove = Some(idx);
-                }
-                let amt = format!(
-                    "-{} {}",
-                    num(e.amount),
-                    currency(&e.currency, app.db.as_deref())
-                );
-                ui.label(RichText::new(amt).size(12.5).color(BAD));
-                ui.with_layout(ltr(), |ui| {
-                    let note = if e.note.is_empty() {
-                        "Затрата"
-                    } else {
-                        &e.note
-                    };
-                    ui.add(Label::new(small(note)).truncate());
-                });
             });
-        }
-        if let Some(idx) = remove {
-            app.remove_expense(idx);
-        }
-    });
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut app.expense_note)
+                        .hint_text(RichText::new("За что (необязательно)").color(DIM))
+                        .desired_width(220.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui
+                    .add_enabled(app.expense_amount > 0.0, egui::Button::new("Добавить"))
+                    .clicked()
+                    || enter)
+                    && app.expense_amount > 0.0
+                {
+                    add = true;
+                }
+            });
+            if add {
+                app.add_expense();
+            }
+            let mut remove = None;
+            for (idx, e) in app.session.active_expenses() {
+                row(ui, 20.0, rtl(), |ui| {
+                    if ui
+                        .add(egui::Button::new("×").frame(false))
+                        .on_hover_text("Убрать")
+                        .clicked()
+                    {
+                        remove = Some(idx);
+                    }
+                    let amt = format!(
+                        "-{} {}",
+                        num(e.amount),
+                        currency(&e.currency, app.db.as_deref())
+                    );
+                    ui.label(RichText::new(amt).size(12.5).color(BAD));
+                    ui.with_layout(ltr(), |ui| {
+                        let note = if e.note.is_empty() {
+                            "Затрата"
+                        } else {
+                            &e.note
+                        };
+                        ui.add(Label::new(small(note)).truncate());
+                    });
+                });
+            }
+            if let Some(idx) = remove {
+                app.remove_expense(idx);
+            }
+        });
 }
 
 fn session_stats(ui: &mut Ui, s: &Stats) {
@@ -3122,8 +3136,8 @@ fn rate_day_readout(d: &RateDay) -> String {
         _ => d.date.clone(),
     };
     format!(
-        "{short}: 1 бож. = {} хаоса · {} возв.",
-        num(d.chaos_per_divine),
+        "{short}: 1 бож. = {} · {} возв.",
+        in_unit(d.chaos_per_divine, "chaos"),
         num(d.exalted_per_divine.round())
     )
 }
@@ -3201,8 +3215,8 @@ fn rates_overview(ui: &mut Ui, app: &mut App) {
                 ui.label(
                     strong(
                         format!(
-                            "1 бож. = {} хаоса · {} возв.",
-                            num(c_per_d),
+                            "1 бож. = {} · {} возв.",
+                            in_unit(c_per_d, "chaos"),
                             num(ex_per_d.round())
                         ),
                         14.0,
@@ -3253,7 +3267,8 @@ fn rates_overview(ui: &mut Ui, app: &mut App) {
                     parts.push(format!("{} хаос.", num(in_ex / ex_per_c)));
                 }
                 if app.conv_currency != "exalted" {
-                    parts.push(format!("{} возв.", num(in_ex.round())));
+                    let shown_ex = if in_ex >= 10.0 { in_ex.round() } else { in_ex };
+                    parts.push(format!("{} возв.", num(shown_ex)));
                 }
                 if !parts.is_empty() {
                     ui.label(

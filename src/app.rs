@@ -337,6 +337,9 @@ impl App {
                 // Words of the language the player has just left.
                 Reply::Db(Ok(db)) if db.lang != self.cfg.lang => {}
                 Reply::Db(Ok(db)) => {
+                    if self.cfg.tablets.translate_mods(&db) {
+                        let _ = store::save("config.json", &self.cfg);
+                    }
                     self.db = Some(db);
                     self.db_error = None;
                     if let Some((text, mode)) = self.waiting_text.take() {
@@ -438,13 +441,17 @@ impl App {
                 Reply::Rates(r) => {
                     self.rates_busy = false;
                     match r {
-                        Ok(r) if r.league == self.cfg.league => {
+                        Ok(mut r) if r.league == self.cfg.league => {
+                            if r.partial {
+                                r.merge_missing(&self.rates);
+                            }
                             self.rates = r;
                             self.rates_error = None;
                             let _ = store::save_cached("rates.json", &self.rates);
                             if self.rate_history.record(&(self.today)(), &self.rates) {
                                 self.rate_history.save();
                             }
+                            self.match_rate();
                             self.stash_changed();
                             if let Some((text, mode)) = self.waiting_text.take() {
                                 self.item_text(&text, mode);
@@ -511,6 +518,7 @@ impl App {
     }
 
     pub fn set_league(&mut self, league: String) {
+        let changed = self.cfg.league != league;
         self.cfg.league = league;
         if self.rates.league != self.cfg.league {
             self.rates = Some(Rates::cached())
@@ -518,15 +526,23 @@ impl App {
                 .unwrap_or_default();
         }
         // Every league has its own stash; park the old one on disk.
-        if !self.stash.league.is_empty() && self.stash.league != self.cfg.league {
+        let stash_switched = !self.stash.league.is_empty() && self.stash.league != self.cfg.league;
+        if stash_switched {
             let _ = store::save(&stash_file(&self.stash.league), &self.stash);
             let old: Stash = store::load(&stash_file(&self.cfg.league)).unwrap_or_default();
             self.stash = old.upgraded();
         }
-        if self.stash.league != self.cfg.league {
+        if changed || stash_switched || self.stash.league != self.cfg.league {
             self.session.forget();
+            self.open = None;
+            self.readings = (0, vec![]);
+            self.lots = Look::Idle;
+            self.save_session();
         }
         self.stash.league.clone_from(&self.cfg.league);
+        if changed || stash_switched {
+            let _ = store::save("stash.json", &self.stash);
+        }
         self.actions.push(Action::Apply);
         self.want_rates();
     }
@@ -961,7 +977,9 @@ impl App {
         let Some(c) = &self.check else { return };
         let shown = Shown::new(&c.item);
         // One thing cannot be worn twice.
-        self.wardrobe.worn.retain(|_, s| *s != shown);
+        self.wardrobe
+            .worn
+            .retain(|_, s| !wear::same_shown(s, &shown));
         self.wardrobe.worn.insert(place.to_owned(), shown);
         self.wardrobe.save();
         self.advise();

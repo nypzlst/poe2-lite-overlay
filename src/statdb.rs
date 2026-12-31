@@ -90,6 +90,7 @@ pub struct StatMatch {
 pub struct Db {
     pub lang: Lang,
     stats: Vec<Stat>,
+    stat_texts: HashMap<String, String>,
     by_key: HashMap<String, Vec<u32>>,
     by_stem: HashMap<String, Vec<u32>>,
     /// Base type (lower-case) -> (shown name, item group).
@@ -126,6 +127,9 @@ impl Db {
                 let n = db.stats.len() as u32;
                 db.by_stem.entry(text::stem(&key)).or_default().push(n);
                 db.by_key.entry(key.clone()).or_default().push(n);
+                db.stat_texts
+                    .entry(e.id.clone())
+                    .or_insert_with(|| e.text.clone());
                 db.stats.push(Stat {
                     id: e.id,
                     kind,
@@ -184,6 +188,11 @@ impl Db {
 
     pub fn currency_name(&self, id: &str) -> Option<&str> {
         self.currency_names.get(id).map(String::as_str)
+    }
+
+    /// Raw trade template text for a stat id in this database's language.
+    pub fn stat_text(&self, id: &str) -> Option<&str> {
+        self.stat_texts.get(id).map(String::as_str)
     }
 
     /// What to tell apart in the stash.

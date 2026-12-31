@@ -127,10 +127,13 @@ impl Bucket {
                     .filter(|t| now.duration_since(**t) < rule.period)
                     .count();
                 // Hits only this window knows about are older than the
-                // previous, shorter window.
-                let when = now.checked_sub(shorter).unwrap_or(now);
-                for _ in ours..used.min(rule.max) {
-                    self.hits.push_back(when);
+                // previous, shorter window. When the system has been up for
+                // less than `shorter`, skip synthesizing hits so long-window
+                // counters never poison the shortest burst window.
+                if let Some(when) = now.checked_sub(shorter) {
+                    for _ in ours..used.min(rule.max) {
+                        self.hits.push_back(when);
+                    }
                 }
                 shorter = rule.period;
                 if ban > 0 {
@@ -207,8 +210,8 @@ pub struct Trade {
     pub lang: Lang,
     pub session: Option<Token>,
     policies: HashMap<&'static str, Policy>,
-    /// Questions with more lots than the site sorts.
-    crowded: Vec<Value>,
+    /// Questions `(league, body)` with more lots than the site sorts.
+    crowded: Vec<(String, Value)>,
 }
 
 impl Default for Trade {
@@ -246,13 +249,21 @@ struct SearchReply {
 }
 
 impl Trade {
+    fn reset_account_buckets(&mut self) {
+        for p in self.policies.values_mut() {
+            p.account = Bucket::new("");
+        }
+    }
+
     pub fn set_session(&mut self, session: Option<Token>) {
         self.session = session;
         self.crowded.clear();
+        self.reset_account_buckets();
     }
 
     pub fn take_session(&mut self) -> Option<Token> {
         self.crowded.clear();
+        self.reset_account_buckets();
         self.session.take()
     }
 
@@ -340,9 +351,11 @@ impl Trade {
         league: &str,
         body: &Value,
     ) -> Result<(SearchReply, Option<&'static str>), Error> {
+        let key = (league.to_owned(), body.clone());
         let partial = |r: &SearchReply| r.inexact == Some(true);
         let mut all = None;
-        if !self.crowded.contains(body) {
+        let was_crowded = self.crowded.iter().any(|k| k == &key);
+        if !was_crowded {
             let r = self.search(http, league, body)?;
             if !partial(&r) {
                 return Ok((r, None));
@@ -350,7 +363,7 @@ impl Trade {
             all = Some(r);
             // Remembered, so that a pause the site asks for now does not make
             // the next try start from the beginning.
-            self.crowded.push(body.clone());
+            self.crowded.push(key.clone());
             if self.crowded.len() > 50 {
                 self.crowded.remove(0);
             }
@@ -359,11 +372,16 @@ impl Trade {
         for (age, words) in FRESH {
             let r = match self.search(http, league, &lately(body, age)) {
                 Ok(r) => r,
+                Err(Error::SessionExpired) => return Err(Error::SessionExpired),
+                Err(e @ Error::Wait(_)) if best.is_none() && all.is_none() => return Err(e),
+                Err(Error::Wait(_)) => break,
                 // Adding `indexed` adds a `trade_filters` group and may exceed
-                // the unauthenticated complexity cap; keep the already-fetched
-                // result instead of failing the search.
-                Err(_) if best.is_some() || all.is_some() => break,
-                Err(e) => return Err(e),
+                // the unauthenticated complexity cap; evict from `crowded` so
+                // retries fall back to the baseline search instead of failing.
+                Err(_) => {
+                    self.crowded.retain(|k| k != &key);
+                    break;
+                }
             };
             // Too few to tell a price: better the lots of a longer time.
             if r.result.len() < PAGE {
@@ -727,5 +745,53 @@ mod tests {
             t,
         );
         assert_eq!(p.wait(t), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn long_window_does_not_poison_burst_window_on_short_uptime() {
+        let mut p = Policy::new("5:10:60,100:21600:3600");
+        let t = Instant::now();
+        // Even if the long window period exceeds uptime, we must not dump 90
+        // synthetic hits into `now` (which would block the 10-second window).
+        let huge_period = "5:10:60,100:999999999:3600";
+        p.learn(
+            &Response {
+                status: 200,
+                headers: HashMap::from([
+                    ("x-rate-limit-ip".into(), huge_period.into()),
+                    (
+                        "x-rate-limit-ip-state".into(),
+                        "1:10:0,90:999999999:0".into(),
+                    ),
+                ]),
+                body: vec![],
+            },
+            t,
+        );
+        // After the 10s rule, `shorter` is 10s; wait is only from the 10s window if 90 hits leaked.
+        // Note: on systems with uptime > 10s, `checked_sub(10s)` succeeds and puts them at t-10s
+        // (which is OUTSIDE `< 10s` window!). On systems with uptime < 10s, `checked_sub` returns
+        // None and skips them. Either way, `wait(t)` must be ZERO!
+        assert!(p.wait(t).is_zero());
+    }
+
+    #[test]
+    fn account_buckets_reset_on_session_change() {
+        let mut trade = Trade::default();
+        let t = Instant::now();
+        trade.policies.get_mut("search").unwrap().learn(
+            &Response {
+                status: 200,
+                headers: HashMap::from([
+                    ("x-rate-limit-account".into(), "5:10:60".into()),
+                    ("x-rate-limit-account-state".into(), "5:10:60".into()),
+                ]),
+                body: vec![],
+            },
+            t,
+        );
+        assert!(trade.policies["search"].account.blocked.is_some());
+        trade.set_session(None);
+        assert!(trade.policies["search"].account.blocked.is_none());
     }
 }

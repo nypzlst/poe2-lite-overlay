@@ -3,10 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::item::{Item, Mod};
+use crate::item::{Item, Mod, Rarity};
 use crate::lang::Lang;
 use crate::maps;
-use crate::statdb::Kind;
+use crate::statdb::{Db, Kind};
 use crate::text;
 
 /// What the player wants to do with a tablet or a tablet modifier.
@@ -124,8 +124,21 @@ pub fn known_kinds(lang: Lang) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Canonical `(id, display_text)` for a tablet's base type.
+/// Canonical `(id, display_text)` for a tablet's base type (or unique name).
 pub fn kind_of(it: &Item, lang: Lang) -> (String, String) {
+    if it.rarity == Rarity::Unique {
+        if let Some(name) = it.name.as_deref().filter(|n| !n.is_empty()) {
+            return (format!("unique:{}", text::name_key(name)), name.to_owned());
+        }
+        let prefix = match lang {
+            Lang::Ru => "Уник",
+            Lang::En => "Unique",
+        };
+        return (
+            format!("unique-base:{}", text::name_key(&it.base)),
+            format!("{prefix}: {}", it.base),
+        );
+    }
     let key = text::name_key(&it.base);
     if let Some((id, ru, en, _)) = KINDS.iter().find(|(_, ru, en, aliases)| {
         text::name_key(ru) == key || text::name_key(en) == key || aliases.iter().any(|a| *a == key)
@@ -221,6 +234,23 @@ impl Rules {
                 .to_owned();
             }
         }
+    }
+
+    /// Updates displayed labels of marked tablet modifiers using the loaded
+    /// trade stat dictionary for the current game language. Returns `true` if
+    /// any label changed.
+    pub fn translate_mods(&mut self, db: &Db) -> bool {
+        let mut changed = false;
+        for m in &mut self.mods {
+            if let Some(raw) = db.stat_text(&m.id) {
+                let masked = maps::masked(raw);
+                if m.text != masked {
+                    m.text = masked;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -348,6 +378,40 @@ mod tests {
         // Switching mark updates in place; clicking same mark removes it.
         r.toggle_kind(id_ru.clone(), text_ru.clone(), Mark::Junk);
         assert_eq!(r.kind_mark(&id_ru), Some(Mark::Junk));
+        // Unique tablets never inherit normal base Junk verdicts.
+        let mut uniq = tablet("Плитка Делириума", &[]);
+        uniq.rarity = Rarity::Unique;
+        uniq.name = Some("Видения рая".into());
+        assert_eq!(verdict(&r, &uniq, Lang::Ru), Verdict::None);
+        let (uid, utext) = kind_of(&uniq, Lang::Ru);
+        assert!(uid.starts_with("unique:"));
+        assert_eq!(utext, "Видения рая");
+        // Unidentified unique tablet also never inherits normal base Junk.
+        let mut unid_uniq = tablet("Плитка Делириума", &[]);
+        unid_uniq.rarity = Rarity::Unique;
+        unid_uniq.unidentified = true;
+        assert_eq!(verdict(&r, &unid_uniq, Lang::Ru), Verdict::None);
+        // Translating mod labels updates text from loaded Db.
+        let db = Db::new(
+            crate::statdb::Groups {
+                result: vec![crate::statdb::Group {
+                    id: "explicit".into(),
+                    entries: vec![crate::statdb::RawStat {
+                        id: "explicit.stat_1".into(),
+                        text: "#% increased Quantity of Items".into(),
+                    }],
+                }],
+            },
+            crate::statdb::Groups { result: vec![] },
+            crate::statdb::Groups { result: vec![] },
+        );
+        r.toggle_mod(
+            "explicit.stat_1".into(),
+            "#% увеличение количества предметов".into(),
+            Mark::Keep,
+        );
+        assert!(r.translate_mods(&db));
+        assert_eq!(r.mods[0].text, "#% increased Quantity of Items");
         r.toggle_kind(id_ru.clone(), text_ru, Mark::Junk);
         assert_eq!(r.kind_mark(&id_ru), None);
     }

@@ -435,6 +435,8 @@ pub struct Income {
     pub expenses: f64,
     /// Of this session, between the two counts.
     pub seconds: u64,
+    /// Finished maps inside this income window.
+    pub maps: usize,
     /// Times of the oldest and the latest count the tabs are compared with,
     /// if the oldest was before this session.
     pub since: Option<(u64, u64)>,
@@ -471,6 +473,7 @@ impl Income {
             exalted: parts.iter().map(|p| p.2).sum(),
             expenses: 0.0,
             seconds: b.time.saturating_sub(a.time),
+            maps: 0,
             since: None,
             unseen: false,
             parts,
@@ -488,9 +491,9 @@ impl Income {
         (self.seconds >= 600 && !self.unseen).then_some(self.exalted * 3600.0 / self.seconds as f64)
     }
 
-    /// Average net profit per finished map in this session.
-    pub fn per_map(&self, finished_maps: usize) -> Option<f64> {
-        (finished_maps > 0 && !self.unseen).then_some(self.exalted / finished_maps as f64)
+    /// Average net profit per finished map inside this income window.
+    pub fn per_map(&self) -> Option<f64> {
+        (self.maps > 0 && !self.unseen).then_some(self.exalted / self.maps as f64)
     }
 }
 
@@ -599,15 +602,49 @@ impl Session {
         self.began = 0;
     }
 
+    fn expense_active(&self, e: &Expense, now_unix: u64) -> bool {
+        if e.time == 0 {
+            return false;
+        }
+        let start = self.start();
+        if start > 0 {
+            local(e.time) >= start
+        } else {
+            now_unix.saturating_sub(e.time) <= 12 * 3600
+        }
+    }
+
+    fn prune_expenses(&mut self, now_unix: u64) {
+        let start = self.start();
+        self.expenses.retain(|e| {
+            e.time > 0
+                && if start > 0 {
+                    local(e.time) >= start
+                } else {
+                    now_unix.saturating_sub(e.time) <= 12 * 3600
+                }
+        });
+    }
+
     pub fn add_expense(&mut self, amount: f64, currency: &str, note: String) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
+        let mut now_unix = trade::now();
+        // Guard against 1-second rounding jitter right after `start_over()`.
+        let start = self.start();
+        if start > 0 {
+            let loc = local(now_unix);
+            if loc < start {
+                now_unix = now_unix.saturating_add(start - loc);
+            }
+        }
+        self.prune_expenses(now_unix);
         self.expenses.push(Expense {
             amount,
             currency: currency.to_owned(),
             note: note.trim().to_owned(),
-            time: trade::now(),
+            time: now_unix,
         });
     }
 
@@ -617,20 +654,38 @@ impl Session {
         }
     }
 
-    pub fn expenses_exalted(&self, rates: &Rates) -> f64 {
+    /// Manual expenses belonging to the current session, paired with their
+    /// original index in `self.expenses` for removal.
+    pub fn active_expenses(&self) -> Vec<(usize, &Expense)> {
+        let now_unix = trade::now();
         self.expenses
             .iter()
-            .filter_map(|e| Some(e.amount * rates.exalted(&e.currency)?))
+            .enumerate()
+            .filter(|(_, e)| self.expense_active(e, now_unix))
+            .collect()
+    }
+
+    pub fn expenses_exalted(&self, rates: &Rates) -> f64 {
+        self.active_expenses()
+            .into_iter()
+            .filter_map(|(_, e)| {
+                let v = e.amount * rates.exalted(&e.currency)?;
+                v.is_finite().then_some(v)
+            })
             .sum()
     }
 
     /// A fresh count of a tab. The first one of a session is compared with the
     /// last one `before` it: by then the income may already be in the stash.
     pub fn counted(&mut self, tab: u64, shot: &Shot, before: Option<Shot>) {
-        let long_ago = shot.time.saturating_sub(self.began) > 12 * 3600;
-        if local(self.began) < self.start() || (self.log.start.is_none() && long_ago) {
-            self.forget();
+        let stale_bases = self.began > 0
+            && (local(self.began) < self.start()
+                || (self.log.start.is_none() && shot.time.saturating_sub(self.began) > 12 * 3600));
+        if stale_bases {
+            self.bases.clear();
+            self.began = 0;
         }
+        self.prune_expenses(shot.time);
         if self.bases.is_empty() {
             self.began = shot.time;
         }
@@ -695,11 +750,15 @@ impl Session {
         let exp = self.expenses_exalted(rates);
         i.expenses = exp;
         i.exalted -= exp;
-        let (from, start) = (local(a.time), self.start());
+        let (from, to, start) = (local(a.time), local(b.time), self.start());
         if from < start {
             i.since = Some((a.time, latest));
-            i.seconds = local(b.time).saturating_sub(start);
+            i.seconds = to.saturating_sub(start);
             i.unseen = self.unseen(from) > 600;
+        }
+        let win_start = from.max(start);
+        if to > win_start && self.log.start.is_some() {
+            i.maps = self.log.between(win_start, to, to).finished();
         }
         Some(i)
     }
@@ -1070,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn expenses_deduct_from_net_income_and_per_map() {
+    fn expenses_deduct_from_net_income_and_survive_first_count() {
         let rates = Rates {
             exalted_per_divine: 400.0,
             divine: [("chaos".into(), 0.05), ("exalted".into(), 0.0025)].into(),
@@ -1078,7 +1137,7 @@ mod tests {
         };
         let mut s = Session::default();
         let now = trade::now();
-        let tab = |time: u64, ex: u32| Counted {
+        let make_tab = |time: u64, ex: u32| Counted {
             id: 1,
             kind: Kind::Currency,
             label: None,
@@ -1090,16 +1149,81 @@ mod tests {
                 cells: 1,
             }],
         };
-        let t1 = tab(now - 1200, 100);
-        let t2 = tab(now, 300);
-        s.counted(1, &t1.shot(), None);
+        // Pre-snapshot expense added right after start_over() must survive the first count.
+        s.start_over();
         s.add_expense(5.0, "chaos", "фрагменты".into()); // 5 * 20 = 100 ex
+        // Stale expense from yesterday must be ignored and pruned.
+        s.expenses.push(Expense {
+            amount: 99.0,
+            currency: "divine".into(),
+            note: "вчера".into(),
+            time: now.saturating_sub(24 * 3600),
+        });
+        assert_eq!(s.active_expenses().len(), 1);
+        let t1 = make_tab(now, 100);
+        let t2 = make_tab(now + 1200, 300);
+        s.counted(1, &t1.shot(), None);
+        assert_eq!(s.expenses.len(), 1);
         let inc = s.income(&[t2], &rates).unwrap();
         assert!((inc.expenses - 100.0).abs() < 0.01);
         assert!((inc.exalted - 100.0).abs() < 0.01);
-        assert!((inc.per_map(4).unwrap() - 25.0).abs() < 0.01);
-        assert!(inc.per_map(0).is_none());
+        assert!(inc.per_map().is_none());
         s.forget();
         assert!(s.expenses.is_empty());
+    }
+
+    #[test]
+    fn per_map_counts_only_finished_maps_inside_income_window() {
+        let rates = Rates {
+            exalted_per_divine: 100.0,
+            divine: [("exalted".into(), 0.01)].into(),
+            ..Rates::default()
+        };
+        let now = trade::now();
+        let loc_now = local(now);
+        let mut s = Session::default();
+        s.log.start = Some(loc_now - 3600);
+        // Map 1 finished BEFORE first stash snapshot (must NOT be counted).
+        s.log.visits.push(Visit {
+            id: "MapA".into(),
+            seed: "1".into(),
+            name: "MapA".into(),
+            level: 79,
+            from: loc_now - 3000,
+            to: Some(loc_now - 2600),
+        });
+        // Map 2 finished INSIDE snapshot window [now-2000, now-600].
+        s.log.visits.push(Visit {
+            id: "MapB".into(),
+            seed: "2".into(),
+            name: "MapB".into(),
+            level: 79,
+            from: loc_now - 1800,
+            to: Some(loc_now - 1400),
+        });
+        // Map 3 finished INSIDE snapshot window [now-2000, now-600].
+        s.log.visits.push(Visit {
+            id: "MapC".into(),
+            seed: "3".into(),
+            name: "MapC".into(),
+            level: 79,
+            from: loc_now - 1200,
+            to: Some(loc_now - 800),
+        });
+        // Map 4 finished AFTER second stash snapshot (must NOT be counted).
+        s.log.visits.push(Visit {
+            id: "MapD".into(),
+            seed: "4".into(),
+            name: "MapD".into(),
+            level: 79,
+            from: loc_now - 500,
+            to: Some(loc_now - 100),
+        });
+        let t1 = tab(1, now - 2000, &[("exalted", 10)]);
+        let t2 = tab(1, now - 600, &[("exalted", 110)]);
+        s.counted(1, &t1.shot(), None);
+        let inc = s.income(&[t2], &rates).unwrap();
+        assert_eq!(inc.maps, 2);
+        assert!((inc.per_map().unwrap() - 50.0).abs() < 0.01);
     }
 }

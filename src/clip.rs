@@ -250,7 +250,9 @@ impl Snapshot {
             return;
         }
         unsafe {
-            if read_text_open().as_deref() == Some(expected) {
+            if read_text_open()
+                .is_some_and(|cur| normalize_lines(&cur) == normalize_lines(expected))
+            {
                 if should_restore(self.text.as_deref(), expected, !self.entries.is_empty()) {
                     self.restore_open();
                 } else {
@@ -337,18 +339,18 @@ static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 /// Retries briefly because Windows' Clipboard History service (`cbdhsvc`)
 /// records `Ctrl+C` entries asynchronously (typically within 100–400 ms).
 pub fn clean_history_async(text: String) {
-    if !history_enabled() {
-        return;
-    }
     std::thread::spawn(move || {
+        if !history_enabled() {
+            return;
+        }
         let target = [normalize_lines(&text)];
         for delay_ms in [150, 300, 500] {
             std::thread::sleep(Duration::from_millis(delay_ms));
             let _lock = HISTORY_LOCK.lock();
             match winrt::delete_matching(&target) {
                 HistoryResult::Done(removed) if !removed.is_empty() => break,
-                HistoryResult::AccessDenied | HistoryResult::Disabled => break,
-                HistoryResult::Done(_) => {}
+                HistoryResult::Disabled => break,
+                HistoryResult::Done(_) | HistoryResult::AccessDenied => {}
             }
         }
     });

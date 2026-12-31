@@ -89,7 +89,19 @@ impl Summary {
         for m in &it.mods {
             let parsed = text::parse_line(&m.text);
             let k = &parsed.key;
-            if k.contains("приспешник") || k.contains("minion") || k.contains("bonded") {
+            if k.contains("приспешник")
+                || k.contains("minion")
+                || k.contains("bonded")
+                || k.contains("враг")
+                || k.contains("enemies")
+                || k.contains("enemy")
+                || k.contains("presence")
+                || k.contains("присутстви")
+                || k.contains("за каждые")
+                || k.contains("за каждый")
+                || k.contains(" per ")
+                || k.starts_with("per ")
+            {
                 continue;
             }
             let Some(v) = m
@@ -111,15 +123,32 @@ impl Summary {
             {
                 s.mana += v;
             } else if flat
+                && it.energy_shield.is_none()
+                && (k.contains("к максимуму энергетического щита")
+                    || k.contains("to maximum energy shield"))
+            {
+                s.es += v;
+            } else if flat
+                && it.armour.is_none()
+                && (k.contains("к броне") || k.contains("to armour"))
+            {
+                s.armour += v;
+            } else if flat
+                && it.evasion.is_none()
+                && (k.contains("к уклонению") || k.contains("to evasion rating"))
+            {
+                s.evasion += v;
+            } else if flat
                 && it.spirit.is_none()
                 && (k.contains("к духу") || k.contains("to spirit"))
             {
                 s.spirit += v;
             } else if (k.contains("сопротивлен") || k.contains("resistance"))
                 && !k.contains("максимальн")
+                && !k.contains("максимум")
                 && !k.contains("maximum")
-                && !k.contains("пробиван")
-                && !k.contains("penetration")
+                && !k.contains("пробива")
+                && !k.contains("penetrat")
                 && !k.contains("снижа")
                 && !k.contains("reduced")
                 && !k.contains("порог")
@@ -151,19 +180,30 @@ impl Summary {
                     s.dexterity += v;
                     s.intelligence += v;
                 } else {
-                    if k.contains("к силе") || k.contains("силе и") || k.contains("strength")
+                    if k.contains("к силе")
+                        || k.contains("силе и")
+                        || k.contains("и силе")
+                        || k.contains("to strength")
+                        || k.contains("strength and")
+                        || k.contains("and strength")
                     {
                         s.strength += v;
                     }
                     if k.contains("к ловкости")
                         || k.contains("ловкости и")
-                        || k.contains("dexterity")
+                        || k.contains("и ловкости")
+                        || k.contains("to dexterity")
+                        || k.contains("dexterity and")
+                        || k.contains("and dexterity")
                     {
                         s.dexterity += v;
                     }
                     if k.contains("к интеллекту")
                         || k.contains("интеллекту и")
-                        || k.contains("intelligence")
+                        || k.contains("и интеллекту")
+                        || k.contains("to intelligence")
+                        || k.contains("intelligence and")
+                        || k.contains("and intelligence")
                     {
                         s.intelligence += v;
                     }
@@ -235,8 +275,9 @@ pub struct Shown {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
     /// Numeric combat/defence/resist/attribute totals for stat-delta display.
-    #[serde(default, skip_serializing_if = "Summary::is_empty")]
-    pub summary: Summary,
+    /// `None` only for legacy `worn.json` entries saved before 1.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
 }
 
 impl Shown {
@@ -253,7 +294,7 @@ impl Shown {
             title,
             stats: it.mods.iter().filter_map(one).collect(),
             base: is_small(it).then(|| it.base.clone()),
-            summary: Summary::of(it),
+            summary: Some(Summary::of(it)),
         }
     }
 
@@ -286,6 +327,19 @@ impl Wardrobe {
         let _ = store::save(FILE, self);
     }
 
+    /// True if `it` matches an item currently saved as worn in any compatible slot.
+    pub fn is_worn(&self, it: &Item) -> bool {
+        let slots = places(it);
+        if slots.is_empty() {
+            return false;
+        }
+        let this = Shown::new(it);
+        slots
+            .iter()
+            .filter_map(|p| self.worn.get(*p))
+            .any(|w| same_shown(w, &this))
+    }
+
     /// Compares `it` numerically against what is currently worn in the same slot.
     /// Works even when no build guide is selected.
     pub fn compare(&self, it: &Item, preferred_place: Option<&str>) -> Option<Comparison> {
@@ -309,12 +363,13 @@ impl Wardrobe {
             .filter(|p| slots.contains(p) && self.worn.contains_key(*p))
             .or_else(|| slots.iter().copied().find(|p| self.worn.contains_key(*p)))?;
         let worn = self.worn.get(place)?;
-        if worn.summary.is_empty() {
+        let Some(worn_summary) = &worn.summary else {
             return Some(Comparison::NeedsResave {
                 worn_title: worn.title.clone(),
             });
-        }
-        let deltas = compare_summary(&this.summary, &worn.summary);
+        };
+        let this_summary = this.summary.as_ref()?;
+        let deltas = compare_summary(this_summary, worn_summary);
         Some(Comparison::Ready {
             worn_title: worn.title.clone(),
             place: place.to_owned(),
@@ -323,7 +378,7 @@ impl Wardrobe {
     }
 }
 
-fn same_shown(a: &Shown, b: &Shown) -> bool {
+pub fn same_shown(a: &Shown, b: &Shown) -> bool {
     a.title == b.title && a.unique == b.unique && a.stats == b.stats && a.base == b.base
 }
 
@@ -893,7 +948,75 @@ mod tests {
         assert_eq!(str_d.diff, -28.0);
         assert!(str_d.warn);
         assert_eq!(find("Инт.").unwrap().diff, 15.0);
-        // Same item against itself returns None.
+        // Same item against itself returns None, and is_worn recognizes it.
         assert!(w.compare(&old, Some("BodyArmour1")).is_none());
+        assert!(w.is_worn(&old));
+        assert!(!w.is_worn(&new));
+    }
+
+    #[test]
+    fn summary_parses_russian_dual_attributes_accessories_and_excludes_debuffs() {
+        let ring = Item {
+            category: Some("accessory.ring"),
+            rarity: Rarity::Rare,
+            base: "Кольцо с аметистом".into(),
+            mods: vec![
+                mk_mod("+14 к силе и ловкости", 14.0),
+                mk_mod("+12 к ловкости и интеллекту", 12.0),
+                mk_mod("+45 к максимуму энергетического щита", 45.0),
+                mk_mod("+2% к максимуму сопротивления огню", 2.0),
+                mk_mod("Урон пробивает 10% сопротивления молнии", 10.0),
+                mk_mod(
+                    "Враги в вашем присутствии имеют -15% к сопротивлению холоду",
+                    -15.0,
+                ),
+                mk_mod("1% увеличение урона за каждые 10 ловкости", 1.0),
+            ],
+            ..Item::default()
+        };
+        let s = Summary::of(&ring);
+        assert_eq!(s.strength, 14.0);
+        assert_eq!(s.dexterity, 26.0);
+        assert_eq!(s.intelligence, 12.0);
+        assert_eq!(s.es, 45.0);
+        assert_eq!(s.fire_res, 0.0);
+        assert_eq!(s.cold_res, 0.0);
+        assert_eq!(s.light_res, 0.0);
+    }
+
+    #[test]
+    fn empty_summary_caster_item_does_not_loop_needs_resave() {
+        let wand = Item {
+            category: Some("weapon.wand"),
+            rarity: Rarity::Rare,
+            base: "Siphoning Wand".into(),
+            mods: vec![mk_mod("+4 to Level of all Spell Skills", 4.0)],
+            ..Item::default()
+        };
+        let other = Item {
+            category: Some("weapon.wand"),
+            rarity: Rarity::Rare,
+            base: "Siphoning Wand".into(),
+            mods: vec![mk_mod("+5 to Level of all Spell Skills", 5.0)],
+            ..Item::default()
+        };
+        let mut w = Wardrobe::default();
+        w.worn.insert("Weapon1".into(), Shown::new(&wand));
+        // Round-trip through JSON to ensure `Some(Summary::default())` persists.
+        let json = serde_json::to_string(&w).unwrap();
+        let loaded: Wardrobe = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            loaded.compare(&other, Some("Weapon1")),
+            Some(Comparison::Ready { deltas, .. }) if deltas.is_empty()
+        ));
+        // Legacy JSON without `summary` field still reports NeedsResave.
+        let legacy: Wardrobe = serde_json::from_str(
+            r#"{"worn":{"Weapon1":{"title":"Old Wand","unique":null,"stats":[]}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy.compare(&other, Some("Weapon1")),
+            Some(Comparison::NeedsResave { .. })
+        ));
     }
 }

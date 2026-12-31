@@ -15,10 +15,11 @@ pub enum Price {
 
 impl Price {
     pub fn exalted(&self, rates: &Rates) -> Option<f64> {
-        match self {
+        let v = match self {
             Self::Rate(id) => rates.exalted(id),
             Self::Fixed { amount, currency } => rates.exalted(currency).map(|r| r * amount),
-        }
+        }?;
+        v.is_finite().then_some(v)
     }
 }
 
@@ -67,7 +68,12 @@ impl Pile {
     }
 
     fn exalted(&self, rates: &Rates) -> f64 {
-        rates.exalted(self.id()).unwrap_or(0.0) * f64::from(self.count)
+        let unit = rates
+            .exalted(self.id())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let total = unit * f64::from(self.count);
+        if total.is_finite() { total } else { 0.0 }
     }
 }
 
@@ -248,18 +254,27 @@ impl Stash {
 
     /// Keeps one entry per day: the last known total.
     pub fn note(&mut self, date: &str, rates: &Rates) {
-        if rates.exalted_per_divine <= 0.0 || (self.tabs.is_empty() && self.items.is_empty()) {
+        if !rates.exalted_per_divine.is_finite()
+            || rates.exalted_per_divine <= 0.0
+            || (self.tabs.is_empty() && self.items.is_empty())
+        {
             return;
         }
         let exalted = self.total(rates);
+        let divine = exalted / rates.exalted_per_divine;
+        if !exalted.is_finite() || !divine.is_finite() {
+            return;
+        }
         let day = Day {
             date: date.into(),
             exalted,
-            divine: exalted / rates.exalted_per_divine,
+            divine,
         };
-        match self.history.last_mut() {
-            Some(d) if d.date == date => *d = day,
-            _ => self.history.push(day),
+        if let Some(d) = self.history.iter_mut().find(|d| d.date == date) {
+            *d = day;
+        } else {
+            self.history.push(day);
+            self.history.sort_by(|a, b| a.date.cmp(&b.date));
         }
         let extra = self.history.len().saturating_sub(KEEP_DAYS);
         self.history.drain(..extra);
@@ -327,6 +342,13 @@ mod tests {
         s.note("2026-12-25", &r);
         assert_eq!(s.history.len(), 2);
         assert_eq!(s.change(), Some((2.25, "2026-12-24")));
+        // NaN or infinite rates must never pollute history with null JSON values.
+        let mut bad = r.clone();
+        bad.exalted_per_divine = f64::NAN;
+        s.note("2026-12-26", &bad);
+        bad.exalted_per_divine = f64::INFINITY;
+        s.note("2026-12-26", &bad);
+        assert_eq!(s.history.len(), 2);
     }
 
     fn label(seed: usize) -> Option<Label> {

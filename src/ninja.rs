@@ -82,9 +82,11 @@ impl RateHistory {
             chaos_per_divine,
             exalted_per_divine: rates.exalted_per_divine,
         };
-        match self.days.last_mut() {
-            Some(last) if last.date == date => *last = day,
-            _ => self.days.push(day),
+        if let Some(existing) = self.days.iter_mut().find(|d| d.date == date) {
+            *existing = day;
+        } else {
+            self.days.push(day);
+            self.days.sort_by(|a, b| a.date.cmp(&b.date));
         }
         if self.days.len() > MAX_HISTORY_DAYS {
             let extra = self.days.len() - MAX_HISTORY_DAYS;
@@ -93,19 +95,44 @@ impl RateHistory {
         true
     }
 
-    /// Percent change over up to the last 7 recorded days, plus day count.
+    /// Percent change over up to the last 7 recorded days, plus calendar day span.
     pub fn change_pct(&self, pick: fn(&RateDay) -> f64) -> Option<(f64, usize)> {
         if self.days.len() < 2 {
             return None;
         }
         let span = self.days.len().min(7);
-        let first = pick(&self.days[self.days.len() - span]);
-        let last = pick(self.days.last()?);
+        let first_day = &self.days[self.days.len() - span];
+        let last_day = self.days.last()?;
+        let first = pick(first_day);
+        let last = pick(last_day);
         if first <= 0.0 || !first.is_finite() || !last.is_finite() {
             return None;
         }
-        Some(((last - first) / first * 100.0, span - 1))
+        let cal_days = day_number(&last_day.date)
+            .zip(day_number(&first_day.date))
+            .and_then(|(b, a)| usize::try_from(b - a).ok())
+            .filter(|&d| d > 0)
+            .unwrap_or(span - 1);
+        Some(((last - first) / first * 100.0, cal_days))
     }
+}
+
+/// Days since Unix epoch for `YYYY-MM-DD` (Howard Hinnant's civil calendar algorithm).
+fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -116,6 +143,9 @@ pub struct Rates {
     pub exalted_per_divine: f64,
     /// Trade id -> price in divine orbs.
     pub divine: HashMap<String, f64>,
+    /// True when some poe.ninja categories failed during `load()`.
+    #[serde(skip)]
+    pub partial: bool,
 }
 
 /// What sums are shown in.
@@ -196,11 +226,26 @@ impl Rates {
             .copied()
             .filter(|&c| c.is_finite() && c > 0.0)
             .map(|c| 1.0 / c)
+            .filter(|&v| v.is_finite() && v > 0.0)
     }
 
     /// Exalted orbs per 1 chaos orb.
     pub fn exalted_per_chaos(&self) -> Option<f64> {
         self.exalted("chaos").filter(|&c| c.is_finite() && c > 0.0)
+    }
+
+    /// Preserves categories from a previous same-league cache when a partial
+    /// poe.ninja fetch missed some overview endpoints (e.g. due to 429).
+    pub fn merge_missing(&mut self, previous: &Self) {
+        if previous.league != self.league {
+            return;
+        }
+        for (id, &val) in &previous.divine {
+            if val.is_finite() && val > 0.0 {
+                self.divine.entry(id.clone()).or_insert(val);
+            }
+        }
+        self.cap_shards();
     }
 
     pub fn load(http: &Client, league: &str) -> Result<Self, String> {
@@ -241,6 +286,11 @@ impl Rates {
             && out.exalted_per_divine.is_finite()
             && out.exalted_per_divine > 0.0
         {
+            if problem.is_some() {
+                // Retry partial fetches in 5 minutes instead of caching them for a full hour.
+                out.partial = true;
+                out.updated = now().saturating_sub(MAX_AGE.saturating_sub(300));
+            }
             Ok(out)
         } else {
             Err(problem.unwrap_or_else(|| "poe.ninja пока не знает цен этой лиги".into()))
@@ -297,7 +347,10 @@ impl Rates {
             .get("exalted")
             .filter(|d| d.is_finite() && **d > 0.0)
         {
-            self.exalted_per_divine = 1.0 / d;
+            let ex_per_div = 1.0 / d;
+            if ex_per_div.is_finite() && ex_per_div > 0.0 {
+                self.exalted_per_divine = ex_per_div;
+            }
         }
         self.divine.entry("divine".into()).or_insert(1.0);
     }
@@ -370,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_history_tracks_days_and_percent_change() {
+    fn rate_history_tracks_calendar_days_and_handles_rollback() {
         let mk = |league: &str, c_per_d: f64, ex_per_d: f64| Rates {
             league: league.into(),
             exalted_per_divine: ex_per_d,
@@ -382,11 +435,47 @@ mod tests {
         assert!(h.change_pct(|d| d.chaos_per_divine).is_none());
         assert!(h.record("2026-12-30", &mk("L1", 14.0, 380.0)));
         let (pct, span) = h.change_pct(|d| d.chaos_per_divine).unwrap();
-        assert_eq!(span, 1);
+        assert_eq!(span, 2, "2026-12-28 to 2026-12-30 is 2 calendar days");
         assert!((pct + 30.0).abs() < 0.01);
+        // Clock rollback to an existing date updates in place instead of duplicating.
+        assert!(h.record("2026-12-28", &mk("L1", 28.0, 360.0)));
+        assert_eq!(h.days.len(), 2);
+        let (pct, span) = h.change_pct(|d| d.chaos_per_divine).unwrap();
+        assert_eq!(span, 2);
+        assert!((pct + 50.0).abs() < 0.01);
         // Switching league resets history.
         assert!(h.record("2026-12-31", &mk("L2", 25.0, 400.0)));
         assert_eq!(h.days.len(), 1);
         assert_eq!(h.league, "L2");
+    }
+
+    #[test]
+    fn partial_rates_merge_missing_from_same_league_only() {
+        let prev = Rates {
+            league: "L1".into(),
+            exalted_per_divine: 300.0,
+            divine: [("chaos".into(), 0.05), ("essence-a".into(), 0.1)].into(),
+            ..Rates::default()
+        };
+        let mut fresh = Rates {
+            league: "L1".into(),
+            exalted_per_divine: 320.0,
+            divine: [("chaos".into(), 0.04)].into(),
+            partial: true,
+            ..Rates::default()
+        };
+        fresh.merge_missing(&prev);
+        assert_eq!(fresh.divine.get("chaos"), Some(&0.04));
+        assert_eq!(fresh.divine.get("essence-a"), Some(&0.1));
+        // Different league must not bleed through.
+        let mut other = Rates {
+            league: "L2".into(),
+            exalted_per_divine: 200.0,
+            divine: [("chaos".into(), 0.05)].into(),
+            partial: true,
+            ..Rates::default()
+        };
+        other.merge_missing(&prev);
+        assert!(!other.divine.contains_key("essence-a"));
     }
 }

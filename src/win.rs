@@ -142,6 +142,8 @@ struct Host {
     started: Instant,
     visible: bool,
     hotkeys: bool,
+    esc_on: bool,
+    slots_paused: bool,
     /// Copy requested from the game, along with what was in the clipboard before.
     copying: Option<Copying>,
     /// Keys we still have to let go of.
@@ -249,6 +251,8 @@ pub fn run() {
             started: Instant::now(),
             visible: false,
             hotkeys: false,
+            esc_on: false,
+            slots_paused: false,
             copying: None,
             release: vec![],
             chat: None,
@@ -580,11 +584,26 @@ impl Host {
         }
         if pressed && m.ctrl && !m.alt {
             // Layout-independent editing shortcuts.
-            match vk {
-                0x43 => self.events.push(Event::Copy),
-                0x58 => self.events.push(Event::Cut),
-                0x56 => self.events.extend(clip::text(self.hwnd).map(Event::Paste)),
-                _ => {}
+            let edit = match vk {
+                0x43 => {
+                    self.events.push(Event::Copy);
+                    true
+                }
+                0x58 => {
+                    self.events.push(Event::Cut);
+                    true
+                }
+                0x56 => {
+                    if let Some(t) = clip::text(self.hwnd) {
+                        self.events.push(Event::Paste(t));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if edit {
+                self.repaint(after);
+                return true;
             }
         }
         let key = match vk {
@@ -648,8 +667,9 @@ impl Host {
                 UnregisterHotKey(self.hwnd, id);
             }
             self.hotkeys = on;
+            self.slots_paused = on && self.app.rebinding.is_some();
             self.set_esc();
-            if !on {
+            if !on || self.slots_paused {
                 return;
             }
             let mut busy = vec![];
@@ -667,6 +687,23 @@ impl Host {
                 self.app.note = Some(format!("Занято другой программой: {}", busy.join(", ")));
             }
         }
+    }
+
+    fn sync_hotkeys(&mut self) {
+        let want_pause = self.hotkeys && self.app.rebinding.is_some();
+        if want_pause != self.slots_paused {
+            if want_pause {
+                unsafe {
+                    for id in 0..Slot::ALL.len() as i32 {
+                        UnregisterHotKey(self.hwnd, id);
+                    }
+                }
+                self.slots_paused = true;
+            } else {
+                self.set_hotkeys(self.hotkeys);
+            }
+        }
+        self.set_esc();
     }
 
     fn hotkey(&mut self, id: i32, after: &mut Vec<After>) {
@@ -732,16 +769,26 @@ impl Host {
         self.app.rebinding = None;
         self.ctx.memory_mut(egui::Memory::stop_text_input);
         unsafe { set_activatable(self.hwnd, false) };
+        self.sync_hotkeys();
     }
 
-    /// Esc closes the panel over the game; other programs need their own Esc.
-    fn set_esc(&self) {
+    /// Esc closes the panel over the game; other programs (and active text
+    /// inputs or hotkey rebinding inside the panel) need their own Esc.
+    fn set_esc(&mut self) {
+        let want = self.panel()
+            && self.hotkeys
+            && self.app.rebinding.is_none()
+            && !self.ctx.wants_keyboard_input();
+        if want == self.esc_on {
+            return;
+        }
         unsafe {
             UnregisterHotKey(self.hwnd, HOTKEY_ESC);
-            if self.panel() && self.hotkeys {
+            if want {
                 RegisterHotKey(self.hwnd, HOTKEY_ESC, MOD_NOREPEAT, u32::from(VK_ESCAPE));
             }
         }
+        self.esc_on = want;
     }
 
     /// The log lies beside the game. Only the program's path is asked for.
@@ -1165,6 +1212,7 @@ impl Host {
             if self.ctx.wants_keyboard_input() || self.app.rebinding.is_some() {
                 self.activate(after);
             }
+            self.sync_hotkeys();
         }
     }
 
